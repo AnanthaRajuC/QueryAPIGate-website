@@ -4611,7 +4611,7 @@ called `examples`.
 | `queryapigate examples unload` | Remove exactly what was installed - the queries, roles, keys, connection and database file, and the example workspace's members, and the workspace itself unless something of yours is in it. |
 | `queryapigate examples status` | Say whether they are loaded (`Loaded`, `Partly loaded`, or `Not loaded`). |
 | `QUERYAPIGATE_LOAD_EXAMPLES=yes` | Load them at server start - for a container (`docker run -e QUERYAPIGATE_LOAD_EXAMPLES=yes -v qag:/data ...`). Idempotent across restarts. Unset, or `no`, leaves things as they are: it never removes anything - use `unload`. |
-| Admin UI | Once loaded, API Repository shows an "Example APIs are loaded" bar with **Remove examples** (and **Finish loading** after an interrupted load). Loading itself is the command above, the variable below or the API. |
+| Admin UI | Once loaded, API Repository in the `default` workspace shows an "Example data is loaded" line with **Remove examples** (and **Finish loading** after an interrupted load). Loading itself is the command above, the variable below or the API. |
 | `POST` / `DELETE` / `GET /api/v1/examples` | The same, over [HTTP](API.md#example-apis). Loading and removing take a server-wide **owner** (the shared key is one): they make and remove administrators. |
 
 Everything installed is **marked `example`** (`"example": true` on each query, role, key and connection; the example
@@ -4761,7 +4761,9 @@ curl 'http://127.0.0.1:5000/api/v1/queries'                        -H 'X-API-Key
 
 A key acts in its own workspace, so the `example-stores` key needs no `/w/...` in the path; an administrator names
 the workspace (`/w/example-stores/...`), as the Console does for them. Loading the examples is what turns
-workspaces on, so the server logs that this experimental feature is in use.
+workspaces on, so the server logs that this experimental feature is in use. The examples themselves are the
+server's, not a workspace's: `/api/v1/examples` loads, removes and reports `default`'s examples and this workspace
+together, whichever workspace it's asked from.
 
 `unload` removes the workspace's example queries, role, key and connection, its three members (their tokens and
 memberships with them), and then the workspace - unless something of yours is in it, which stays, with the
@@ -4894,7 +4896,7 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="25%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png" alt="The API Repository: saved queries grouped into collapsible collections, each with its key count and Postman/Rename actions, beside the selected query's connection, collection, Run/SQL/History/Curl tabs and generated GET /q/ endpoint">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png" alt="The API Repository: one collection's saved queries, headed by its name, query count and a menu with its keys, Postman export and Rename, beside the selected query's one-line header, its connection, author and tags, a strip of run figures with a seven-day sparkline, the Run, SQL, History, Metrics, Access, Cache and Connect tabs, and the GET /q/ request row">
 </a>
 <br><sub>Every saved query becomes a documented REST endpoint - grouped into collections</sub>
 </td>
@@ -12135,14 +12137,14 @@ Open **<http://127.0.0.1:5000/console>**. Two things worth noticing right away:
   numbers - total runs, success rate, average duration, a requests-per-day bar chart - from the seeded
   history above, with no need to call it yourself first.
 
-[![API Repository with the example APIs loaded: the banner saying 11 queries in 4 collections, 5 roles and an examples connection are loaded, with a Remove examples button; the examples-reporting collection open on the left, and example_top_films on the right with its total runs, success rate, durations and a requests-per-day chart](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)
+[![API Repository with the example APIs loaded: a line saying example data is loaded, 11 queries in 4 collections, with What's included and Remove examples; the examples-reporting collection open on the left, and example_top_films on the right with its total runs, success rate, average duration, last run and a seven-day requests sparkline](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)
 
-*API Repository with the examples loaded - the banner with Remove examples, and a query already showing its seeded runs.*
+*API Repository with the examples loaded - the line with Remove examples, and a query already showing its seeded runs.*
 
-From there, the same tabs work as they would for a query you wrote yourself: **SQL** (the query text),
-**History** (every run, seeded or real), **Curl**/**CLI** (copy-pasteable commands), **API Keys**/**Roles**
-(which of the five keys can reach this specific query), **Access**, **Cache** (for the dashboard scenario's
-`cache_ttl=30` queries), **Metrics**. Visit **Access map** (a tab of **Access**, in the sidebar) to see all
+From there, the same tabs work as they would for a query you wrote yourself: **Run**, **SQL** (the query text),
+**History** (every run, seeded or real), **Metrics**, **Access** (which of the five keys and roles can reach this
+specific query, and its query flow), **Cache** (for the dashboard scenario's `cache_ttl=30` queries) and **Connect**
+(copy-pasteable curl and CLI commands, and the query as an MCP tool). Visit **Access map** (a tab of **Access**, in the sidebar) to see all
 five keys and every query they reach laid out at once - the fastest way to build intuition for how
 `connections`/`queries`/`collections` grants actually compose, before designing your own.
 
@@ -12930,11 +12932,11 @@ you can hand to a teammate without them writing a single request by hand.
 
 ## From the admin UI
 
-Open **API Repository**, click **Collections**, pick a collection, then click **Postman** (next to the key
-count and **Rename**, in the collection's own query list) - downloads a `.json` file ready to import into
-Postman (File → Import).
+Open **API Repository**, open a collection (the back arrow above the query list shows them all), then choose
+**Download Postman collection** from the collection's **⋯** menu (beside its name, with the keys granted it and
+**Rename…**) - downloads a `.json` file ready to import into Postman (File → Import).
 
-[![API Repository with a collection open: above its query list, the key count, a Postman link and Rename](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)
+[![API Repository with a collection open: above its query list, the collection's name, its query count and its ⋯ menu](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)
 
 *A collection open in API Repository - Postman sits beside the key count and Rename.*
 
@@ -14443,7 +14445,7 @@ allows the write - and then a person approves each write before it runs. See
 
 **Hiding a query from agents while it keeps serving REST.** A saved query carries an `mcp` flag (default on). Turn it
 off and the query is no longer listed or callable as an MCP tool - a call by name is refused with `mcp_disabled` -
-but it still answers over REST exactly as before. Toggle it in the Console on the API Repository's **MCP** tab (it
+but it still answers over REST exactly as before. Toggle it in the Console under the API Repository's **Connect → MCP** (it
 takes effect at once, no new version), set `"mcp": false` in the query definition when you save it, or
 `PATCH /api/v1/queries/{name}/versions/{version}` with `{"mcp": false}`. Use it for queries that are fine for your
 apps but you don't want an agent reaching for.
@@ -15130,7 +15132,7 @@ QUERYAPIGATE_HOME=/srv/queryapigate queryapigate export example_rentals_since \
 - **`--param name=value`** (repeatable) supplies parameters, validated by the query's rules as over REST;
   `--connection` overrides the query's connection; `--timeout` overrides `QUERYAPIGATE_QUERY_TIMEOUT`.
 
-The exact command for any query, with its parameters filled in, is on its **CLI** tab - see
+The exact command for any query, with its parameters filled in, is under its **Connect → CLI** - see
 [Get the exact CLI command for a saved query](31-get-the-cli-command-for-a-query.md).
 
 ## Step 2: Know how it fails
@@ -15270,9 +15272,9 @@ Source: https://queryapigate.com/Guide.dc.html?g=31-get-the-cli-command-for-a-qu
 **Time:** 2 minutes. **You'll end up with:** a ready-to-run `queryapigate export` command for one saved query - its
 name, parameters and a dated output path filled in - copied from the Console instead of written by hand.
 
-## Step 1: Open the query's CLI tab
+## Step 1: Open the query's CLI command
 
-**API Repository → (the query) → CLI**. For `example_rentals_since` from the
+**API Repository → (the query) → Connect → CLI**. For `example_rentals_since` from the
 [example APIs](05-try-the-built-in-example-apis.md):
 
 ```bash
@@ -15284,9 +15286,9 @@ queryapigate export 'example_rentals_since' \
 
 **Copy command** puts it on the clipboard.
 
-[![example_rentals_since in API Repository with its CLI tab open: queryapigate export 'example_rentals_since' --param 'since=2000-01-01' --format csv --out '/exports/example_rentals_since_{date}.csv'](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)
+[![example_rentals_since in API Repository with Connect open on CLI: queryapigate export 'example_rentals_since' --param 'since=2000-01-01' --format csv --out '/exports/example_rentals_since_{date}.csv'](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)
 
-*The CLI tab of `example_rentals_since`.*
+*Connect → CLI for `example_rentals_since`.*
 
 How each line is built:
 
@@ -15315,7 +15317,7 @@ so the file outlives the container).
 
 ## The same, for curl
 
-The **Curl** tab next to it gives the equivalent HTTP request - the same parameters, against `/q/<name>` with an API
+**curl**, beside it under **Connect**, gives the equivalent HTTP request - the same parameters, against `/q/<name>` with an API
 key. For an export, add `stream=true` so the whole result comes back in one response instead of a page:
 
 ```bash
