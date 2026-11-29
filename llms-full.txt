@@ -380,7 +380,7 @@ nothing that isn't listed here.
 Every setting that holds a secret can also be read from a file named by `NAME_FILE` -
 `QUERYAPIGATE_ENCRYPTION_KEY_FILE`, `QUERYAPIGATE_API_KEY_FILE` and so on.
 
-The Console's **Settings** screen shows every one of these with its effective value and whether it was set or is the default (secrets are reported as configured or not, never shown). Settings that hold secrets can also be read from a file - `QUERYAPIGATE_ENCRYPTION_KEY_FILE` and the like: see [the server's own secrets, from files](API.md#secrets-from-files-and-secrets-managers).
+The Console's **Settings** screen shows every one of these with its effective value, a tab per area, and tags the ones something set - *Set by env*, or *Set by file* for a secret read from its `_FILE`; **Changed** shows only those, and a filter finds a setting by its name, description or variable in every tab (secrets are reported as configured or not, never shown). Settings that hold secrets can also be read from a file - `QUERYAPIGATE_ENCRYPTION_KEY_FILE` and the like: see [the server's own secrets, from files](API.md#secrets-from-files-and-secrets-managers).
 
 ## Calling the API from a browser
 
@@ -1909,7 +1909,7 @@ Clearing the cache is housekeeping, not a change, so it is not audited.
 | Method and path | What it does |
 |---|---|
 | `GET /api/v1/usage/quotas` | Every caller's `calls` and `rows` for this day and this month - what [usage quotas](#usage-quotas) count. |
-| `GET /api/v1/settings` | The server's effective configuration, as sections (`id`, `title`, `description`, `rows`). Each row has the `env` variable, its displayed `value`, its `source` (`env` or `default`) and `env_value`, the raw value for a `.env` export. A secret's `value` only says whether it is configured, and its `env_value` is always null. Read-only: change settings in the environment and restart. |
+| `GET /api/v1/settings` | The server's effective configuration, as sections (`id`, `title`, `description`, `area` - the Console tab it's under - and `rows`). Each row has the `env` variable, its displayed `value`, its `source` (`env`, `file` for a secret read from its `NAME_FILE`, or `default`), `env_value`, the raw value for a `.env` export, `secret`, and `group`, a heading within the section or null. A secret's `value` only says whether it is configured, and its `env_value` is always null; `secret` is also true for a value holding one, such as a URL with a password. Read-only: change settings in the environment and restart. |
 | `POST /api/v1/settings/rekey` | Re-encrypt every stored password (connections and destinations) under the first key in `QUERYAPIGATE_ENCRYPTION_KEY`, so the others can be removed - all in one transaction, or nothing when one can't be decrypted. `{"check": true}` only reports: `keys`, `values`, `by_key` (how many under each listed key, in order), `under_old_keys`, `undecryptable`; a rekey adds `rekeyed`. Owners only (`secrets.rotate`); audited as `rekey`, counts only. See [Rotating the key](#rotating-the-key). |
 | `GET /api/v1/mcp/status` | `{reachable, port}`: whether something answers on the MCP server's port. A plain TCP connect, run only when you ask. |
 | `GET /api/v1/mcp/tools` | What `tools/list` returns for an unrestricted caller: each tool's `name`, `description`, `kind` (`ad-hoc` or `saved query`), `params` and `read_only`. Computed in this process, so it works whether or not `queryapigate mcp` is running. |
@@ -3515,7 +3515,7 @@ and on a `jdbc` or `h2` connection a change to any table re-runs every live quer
 > process.
 
 `GET /api/v1/alerts` (admin only) lists what needs attention now, most severe first. The Console shows the same
-list on its Alerts screen, as a count on the bell in its header, and in Home's System health. Every alert is a live
+list on its Alerts screen, as a count on the bell in its header, and in the health line under Home's title. Every alert is a live
 condition, worked out afresh on each request - nothing is stored, and an alert disappears by itself once its cause
 does (a key extended, a connection fixed, a query sped up).
 
@@ -4845,10 +4845,10 @@ SQL editor, the demo video and the architecture.
 <p align="center">
   <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/home.png">
     <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/home.png"
-         alt="Home: stat tiles for connections, the API Repository, API keys, roles, requests and error rate, System health listing the current alerts (an expiring key, a key over its rate limit, a failing query), recent audit activity, quick actions, and recent ad-hoc and saved-query requests" width="820">
+         alt="Home: a health line under the title naming the most pressing alert, New connection, API Designer and New API beside it, five live tiles (requests, error rate, active queries, pool connections, rate limit rejections), links with counts to connections, APIs, API keys and roles, the eight most recent requests, and recent audit activity beside them" width="820">
   </a>
   <br>
-  <sub>Home: live totals, what needs attention, recent activity, and every recent request - saved APIs and ad-hoc SQL alike.</sub>
+  <sub>Home: its health in one line, live numbers, what is configured, and the latest requests - saved APIs and ad-hoc SQL alike - with recent activity beside them.</sub>
 </p>
 
 <table>
@@ -4971,9 +4971,9 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/settings.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/settings.png" alt="Settings: the server's effective configuration by section, and this browser's Appearance preferences - theme, font size, time zone, time format, table density and reduced motion">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/settings.png" alt="Settings, General tab: a tab per area with counts, a filter and an All / Changed switch, then Storage, Startup, Configuration file and Drivers - each setting's name, variable and description beside its value, the home folder tagged Set by env">
 </a>
-<br><sub>Settings: the server's effective configuration, read-only, plus per-browser appearance and editor preferences</sub>
+<br><sub>Settings: the server's effective configuration, read-only, a tab per area - what was changed is tagged and can be shown alone</sub>
 </td>
 </tr>
 </table>
@@ -14461,10 +14461,10 @@ queries, nothing ad hoc, and can't reach anything outside that collection even i
 
 ## Check it from the admin UI
 
-**Settings > MCP server** shows the configured port, an on-demand **Check now** reachability probe (a
-real TCP connect to that port - never run automatically), and a live **Tools** panel listing exactly what
-`tools/list` currently returns for an unrestricted caller - useful for confirming what's actually exposed
-without needing an MCP client at all.
+The **MCP server** screen has an on-demand **Check now** reachability probe (a real TCP connect to the
+configured port - never run automatically), and a live **Tools** tab listing exactly what `tools/list`
+currently returns for an unrestricted caller - useful for confirming what's actually exposed without needing
+an MCP client at all. **Settings → MCP server** shows the port and the rest of its settings, read-only.
 
 ## Next steps
 
@@ -16733,8 +16733,8 @@ In Docker: `docker compose exec queryapigate queryapigate admins create alice --
 days unless you pass `--expires YYYY-MM-DD` (or `never`, for automation that rotates its own).
 
 Alice signs in by pasting the token into the Console's sign-in page, the first thing a tab without one sees - the
-sidebar then says **Signed in as alice · Owner**, and **Sign out** beside it ends that - or by sending it as
-`X-API-Key`:
+account button at the foot of the sidebar then says **alice**, *Owner · this tab*, and **Sign out** in its menu ends
+that - or by sending it as `X-API-Key`:
 
 ```bash
 curl http://127.0.0.1:5000/api/v1/me -H 'X-API-Key: qagadm_9-2f...'
@@ -17743,8 +17743,8 @@ Experimental: Console sign-in through SSO (QUERYAPIGATE_SSO_CLIENT_ID, QUERYAPIG
   than once (`admin=qag-admins,admin=platform`). Someone in several gets the most capable.
 - Everything must be `https://` (only `localhost` may be plain HTTP), and the Console must be reached over HTTPS: the
   session cookie is `Secure`. Put the server behind [a reverse proxy with real TLS](23-put-it-behind-a-reverse-proxy.md).
-- Anything half-set stops startup, saying what's missing. **Settings → Console sign-in (SSO)** shows what's in use -
-  the secret only as "configured".
+- Anything half-set stops startup, saying what's missing. **Settings → Sign-in**, under *Console sign-in (SSO)*, shows
+  what's in use - the secret only as "configured".
 
 ## Step 3: Sign in
 
@@ -17765,7 +17765,8 @@ The cookie alone is not enough - the same request without the CSRF token gets `4
 {"actor": "alice", "via": "sso", "action": "sign_in", "target": "alice", "changes": {"role": "admin", ...}}
 ```
 
-and every change she makes says `"via": "sso"`. **Sign out** ends the session here and at the provider.
+and every change she makes says `"via": "sso"`. **Sign out**, in the account menu at the foot of the sidebar, ends the
+session here and at the provider.
 
 ## Step 4: Someone with no role
 
@@ -18204,10 +18205,10 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_SERVICE_NAME=queryapigate
   gunicorn --bind 127.0.0.1:5000 --workers 1 --worker-class gthread --threads 8 "queryapigate.app:create_app()"
 ```
 
-**Settings → Tracing** shows the endpoint, the service name and the sampler. Every other
-OpenTelemetry variable works as it does for any service (`OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS` for
-a backend's token, ...). Without the extra installed, setting the endpoint stops the server: *An OTLP endpoint is set
-... run `pip install "queryapigate[otel]"`*.
+**Settings → Observability**, under *Tracing (OpenTelemetry)*, shows the endpoint, the service name and the sampler.
+Every other OpenTelemetry variable works as it does for any service (`OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_EXPORTER_OTLP_HEADERS` for a backend's token, ...). Without the extra installed, setting the endpoint stops the
+server: *An OTLP endpoint is set ... run `pip install "queryapigate[otel]"`*.
 
 ## Step 3: Call it from inside your app's trace
 
