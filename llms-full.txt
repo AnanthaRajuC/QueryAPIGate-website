@@ -1786,7 +1786,7 @@ tag.
 | `DELETE /api/v1/queries/{name}/versions/{n}` | Delete one version; see [Drafts and publishing](#drafts-and-publishing) for what happens to the published one. |
 | `POST /api/v1/queries/{name}/publish` | `{"version": n}`: publish a draft, or an older version to roll back. |
 | `POST /api/v1/queries/{name}/unpublish` | Stop serving it; every version is kept. |
-| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables. |
+| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables. |
 | `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. |
 | `POST /api/v1/queries/validate` | Check a definition without saving it. Returns every problem found, the parameters the SQL uses and the tables it reads. |
 
@@ -4896,7 +4896,7 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="25%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png" alt="The API Repository: one collection's saved queries, headed by its name, query count and a menu with its keys, Postman export and Rename, beside the selected query's one-line header, its connection, author and tags, a strip of run figures with a seven-day sparkline, the Run, SQL, History, Metrics, Access, Cache and Connect tabs, and the GET /q/ request row">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png" alt="The API Repository: one collection's saved queries, headed by its name, query count and a menu with its keys, Postman export and Rename, beside the selected query's one-line header, its connection, author and tags, a strip of run figures with a seven-day sparkline, the Run, SQL, History, Metrics, Access, Flow, Cache and Connect tabs, and the GET /q/ request row">
 </a>
 <br><sub>Every saved query becomes a documented REST endpoint - grouped into collections</sub>
 </td>
@@ -4934,6 +4934,23 @@ SQL editor, the demo video and the architecture.
 <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png" alt="Metrics screen with stat tiles for requests, error rate, active queries, pool and rate limiting, bars for requests by status and queries by connection, and a per-connection latency table">
 </a>
 <br><sub>Live metrics with no Prometheus required - or import the bundled Grafana dashboard for history</sub>
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="50%">
+<a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow.png">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow.png" alt="A saved query's Flow tab in full view: a card per lane, left to right - its roles, with a dashed line to each key made from them and a solid one to signed-in users; who calls it (API keys, signed-in users, an agent, administrators), each with its runs in the last 24 hours; its REST endpoint and MCP tool with theirs; what applies on the way, green when on and dashed when off (authentication, rate limits, IP allow-list, masking, cache); the API itself with its runs and p95; the connection it reads, and the tables, each joined to the database it's in">
+</a>
+<br><sub>A query's Flow, in full view: everything the API touches, from the roles and keys that can call it to the tables it reads - with the last 24 hours on every box</sub>
+</td>
+<td width="50%">
+<a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog.png">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog.png" alt="API Catalog: every saved query as a row of one wide table - identifier, status, description, tags, collection and who it is granted to, and more columns to the right - with a search box, a Columns chooser and Download CSV, and a summary row under the columns">
+</a>
+<br><sub>API Catalog: every API in one searchable table, with the columns you choose and a CSV of what is shown</sub>
 </td>
 </tr>
 </table>
@@ -14728,14 +14745,20 @@ Source: https://queryapigate.com/Guide.dc.html?g=27-check-the-mcp-server-from-th
 without installing an MCP client.
 
 `queryapigate mcp` is a separate process from the server that serves the Console, so the Console can't know about it
-on its own. The **MCP** screen in the sidebar asks on request - and lists the tools a client would see. It has three
-tabs: **Connect a client**, **Reachability** and **Tools**. A link can open one: `/console/mcp?tab=tools`.
+on its own. The **MCP** screen in the sidebar asks on request - and lists the tools a client would see. It has four
+tabs: **Overview**, **Connect a client**, **Reachability** and **Tools**. A link can open one: `/console/mcp?tab=tools`.
 
 ## What the MCP screen shows
 
 [![The MCP server screen on its Tools tab, beside the Connect a client and Reachability tabs: the tools a client sees - each saved query with its kind, parameters, description and MCP activity](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)
 
 *The MCP screen's Tools tab.*
+
+**Overview** - the screen opens on it: the tools by collection, with the roles and keys each collection is granted
+to; which collections agents called most in the last 24 hours, as ranked bars with the total; the published saved
+queries taken off MCP (served at `/q/`, hidden from agents); and each tool with how many agents called it - opened,
+which ones, how often and when they last called. It reads the tools list, the collections and the agent usage report
+(**Agents**, under Observability, has the rest).
 
 **Connect a client** - the config an MCP client needs: the server's URL and a scoped API key as the `X-API-Key`
 header - the same one-entry snippet you paste into Claude Desktop's config.
@@ -15232,7 +15255,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: export
-              image: ghcr.io/anantharajuc/queryapigate:0.52.0
+              image: ghcr.io/anantharajuc/queryapigate:0.53.0
               command: ["queryapigate", "export", "example_rentals_since", "--out", "/exports/{name}_{date}.csv"]
               envFrom:
                 - secretRef:
@@ -15361,7 +15384,7 @@ queryapigate/
 ```yaml
 services:
   queryapigate:
-    image: ghcr.io/anantharajuc/queryapigate:0.52.0   # pin a version - upgrades should be deliberate
+    image: ghcr.io/anantharajuc/queryapigate:0.53.0   # pin a version - upgrades should be deliberate
     restart: unless-stopped
     env_file: .env
     environment:
@@ -15665,11 +15688,11 @@ From the changelog's [versioning policy](../CHANGELOG.md#versioning-and-compatib
 3. **Pin the target version** - never upgrade by accident:
 
    ```bash
-   pip install "queryapigate[server,postgres]==0.52.0"      # not just "queryapigate"
+   pip install "queryapigate[server,postgres]==0.53.0"      # not just "queryapigate"
    ```
 
    ```yaml
-   image: ghcr.io/anantharajuc/queryapigate:0.52.0           # not :latest
+   image: ghcr.io/anantharajuc/queryapigate:0.53.0           # not :latest
    ```
 
 ## During: just start it
@@ -16753,9 +16776,9 @@ curl http://127.0.0.1:5000/api/v1/me -H 'X-API-Key: qagadm_9-2f...'
 In the Console: **Access → Administrators → New administrator**. Their first token, valid for 90 days, is shown
 once - hand it over the way you'd hand over a password. Or with the API:
 
-[![The Administrators screen: alice (Owner), bob (Developer) and carol (Auditor), each with an email, when they were last seen, a token count, and Tokens, edit and delete actions, with a New administrator button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-administrators.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-administrators.png)
+[![The Administrators screen: alice (Owner), bob (Developer) and carol (Auditor), and three example members with only a workspace role in example-stores - each with a ring of their initial, their email, their role, their workspaces, Active, when they were created and last seen, a token count, and Tokens and more actions, with a New administrator button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-administrators.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-administrators.png)
 
-*Access → Administrators - a role each, and their own tokens.*
+*Access → Administrators - a role each, their workspaces, and their own tokens. A name opens their details and activity.*
 
 ```bash
 curl -X POST http://127.0.0.1:5000/api/v1/administrators -H 'X-API-Key: qagadm_9-2f...' \
@@ -20478,7 +20501,7 @@ dataplane:
 
 ```bash
 helm upgrade --install qag oci://ghcr.io/anantharajuc/charts/queryapigate -f values.yaml
-kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.52.0: listening on 0.0.0.0:5000, ...
+kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.53.0: listening on 0.0.0.0:5000, ...
 ```
 
 Behind the chart's ingress it serves as above: the chart sets `QUERYAPIGATE_TRUST_PROXY=1`, and the data plane reads
@@ -20492,7 +20515,7 @@ plane on port 5000. Both need the same secret, settings and store.
 
 ```bash
 export QUERYAPIGATE_DATAPLANE_SECRET="$(openssl rand -hex 32)"   # at least 16 characters; the same for both
-IMAGE=ghcr.io/anantharajuc/queryapigate:0.52.0
+IMAGE=ghcr.io/anantharajuc/queryapigate:0.53.0
 docker run -d --name qag -p 5000:5000 -v qag-data:/data --env-file qag.env \
     -e QUERYAPIGATE_DATAPLANE_SECRET -e QUERYAPIGATE_BIND=127.0.0.1:5001 "$IMAGE"
 docker run -d --name qag-dataplane --network container:qag -v qag-data:/data --env-file qag.env \
