@@ -380,7 +380,7 @@ nothing that isn't listed here.
 Every setting that holds a secret can also be read from a file named by `NAME_FILE` -
 `QUERYAPIGATE_ENCRYPTION_KEY_FILE`, `QUERYAPIGATE_API_KEY_FILE` and so on.
 
-The Console's **Settings** screen shows every one of these with its effective value and whether it was set or is the default (secrets are reported as configured or not, never shown). Settings that hold secrets can also be read from a file - `QUERYAPIGATE_ENCRYPTION_KEY_FILE` and the like: see [the server's own secrets, from files](API.md#secrets-from-files-and-secrets-managers).
+The Console's **Settings** screen shows every one of these with its effective value, a tab per area, and tags the ones something set - *Set by env*, or *Set by file* for a secret read from its `_FILE`; **Changed** shows only those, and a filter finds a setting by its name, description or variable in every tab (secrets are reported as configured or not, never shown). Settings that hold secrets can also be read from a file - `QUERYAPIGATE_ENCRYPTION_KEY_FILE` and the like: see [the server's own secrets, from files](API.md#secrets-from-files-and-secrets-managers).
 
 ## Calling the API from a browser
 
@@ -1890,8 +1890,8 @@ and those `workspaces`.
 | `PATCH /api/v1/collections/{name}` | Rename it: `{"name": "new"}`. Grants follow, and nobody's access narrows part-way. Into an existing collection only with `"merge": true` (409 `collection_exists` otherwise), which also finishes a rename that was interrupted. |
 | `GET /api/v1/collections/{name}/postman` | The collection as a Postman Collection v2.1 file. It holds no key. |
 | `GET /api/v1/examples` | Whether the [example APIs](EXAMPLES.md) are installed: `loaded`, or `partial` after an interrupted load, and what they are. |
-| `POST /api/v1/examples` | Install them (idempotent; completes an interrupted load). The example keys' secrets are in the response, shown this once. 409 `examples_conflict`, changing nothing, if something that isn't an example holds one of their names. |
-| `DELETE /api/v1/examples` | Remove exactly what is marked as an example. `keys_still_granted` names other keys granted an example collection, whose grant now reaches nothing. |
+| `POST /api/v1/examples` | Install them, the example workspace and its members too (idempotent; completes an interrupted load). The example keys' secrets and the members' admin tokens are in the response, shown this once. 409 `examples_conflict`, changing nothing, if something that isn't an example holds one of their names. A server-wide owner's. |
+| `DELETE /api/v1/examples` | Remove exactly what is marked as an example, and the example workspace unless something of yours is in it (`workspace_kept`). `keys_still_granted` names other keys granted an example collection, whose grant now reaches nothing. A server-wide owner's. |
 
 ### The response cache
 
@@ -1909,7 +1909,7 @@ Clearing the cache is housekeeping, not a change, so it is not audited.
 | Method and path | What it does |
 |---|---|
 | `GET /api/v1/usage/quotas` | Every caller's `calls` and `rows` for this day and this month - what [usage quotas](#usage-quotas) count. |
-| `GET /api/v1/settings` | The server's effective configuration, as sections (`id`, `title`, `description`, `rows`). Each row has the `env` variable, its displayed `value`, its `source` (`env` or `default`) and `env_value`, the raw value for a `.env` export. A secret's `value` only says whether it is configured, and its `env_value` is always null. Read-only: change settings in the environment and restart. |
+| `GET /api/v1/settings` | The server's effective configuration, as sections (`id`, `title`, `description`, `area` - the Console tab it's under - and `rows`). Each row has the `env` variable, its displayed `value`, its `source` (`env`, `file` for a secret read from its `NAME_FILE`, or `default`), `env_value`, the raw value for a `.env` export, `secret`, and `group`, a heading within the section or null. A secret's `value` only says whether it is configured, and its `env_value` is always null; `secret` is also true for a value holding one, such as a URL with a password. Read-only: change settings in the environment and restart. |
 | `POST /api/v1/settings/rekey` | Re-encrypt every stored password (connections and destinations) under the first key in `QUERYAPIGATE_ENCRYPTION_KEY`, so the others can be removed - all in one transaction, or nothing when one can't be decrypted. `{"check": true}` only reports: `keys`, `values`, `by_key` (how many under each listed key, in order), `under_old_keys`, `undecryptable`; a rekey adds `rekeyed`. Owners only (`secrets.rotate`); audited as `rekey`, counts only. See [Rotating the key](#rotating-the-key). |
 | `GET /api/v1/mcp/status` | `{reachable, port}`: whether something answers on the MCP server's port. A plain TCP connect, run only when you ask. |
 | `GET /api/v1/mcp/tools` | What `tools/list` returns for an unrestricted caller: each tool's `name`, `description`, `kind` (`ad-hoc` or `saved query`), `params` and `read_only`. Computed in this process, so it works whether or not `queryapigate mcp` is running. |
@@ -2174,16 +2174,22 @@ always. `GET /api/v1/config/managed` lists what's managed and whether it's locke
 
 ## Example APIs
 
-Four worked scenarios (reporting, dashboard, export, partner) ship with the package and can be loaded into a home
-folder and removed again - see [Example APIs](EXAMPLES.md) for the walkthrough. Over HTTP (admin only):
+Four worked scenarios (reporting, dashboard, export, partner) and an example team's workspace, `example-stores`,
+with three members, ship with the package and can be loaded into a home folder and removed again - see
+[Example APIs](EXAMPLES.md) for the walkthrough. Over HTTP (an administrator reads them; loading and removing take a
+server-wide owner, as they make and remove administrators):
 
 - `GET /api/v1/examples` - `{"loaded": true, "partial": false, "connection": "examples", "queries": [...],
-  "roles": [...], "keys": [...], "collections": [...]}`. `partial` means an interrupted load: some of it is installed.
-- `POST /api/v1/examples` - install them. Idempotent; the response lists what was `added`, with the example keys'
-  secrets (`key_secrets`), shown this once. `409 examples_conflict` and nothing changed if a query, role, connection
-  or file that is *not* an example already holds one of their names.
-- `DELETE /api/v1/examples` - remove exactly what is marked `example`, and report any keys still granted an example
-  collection (`keys_still_granted`), whose grant now reaches nothing.
+  "roles": [...], "keys": [...], "collections": [...], "workspace": {...}}`. `partial` means an interrupted load: some
+  of it is installed. `workspace` is the example workspace - `{"name", "workspace", "connection", "queries", "roles",
+  "keys", "members"}` - or `null` when it isn't there.
+- `POST /api/v1/examples` - install them. Idempotent; the response lists what was `added` (`added.workspace`: what
+  went into the example workspace), with the example keys' secrets (`key_secrets`) and the example members' admin
+  tokens (`admin_tokens`), shown this once. `409 examples_conflict` and nothing changed if a query, role, connection,
+  file, workspace or administrator that is *not* an example already holds one of their names.
+- `DELETE /api/v1/examples` - remove exactly what is marked `example`, the example workspace's members, and the
+  workspace once nothing else is in it (`workspace_kept`: what of yours keeps it, or `null`), and report any keys
+  still granted an example collection (`keys_still_granted`), whose grant now reaches nothing.
 
 The same as `queryapigate examples load|unload|status`, and `QUERYAPIGATE_LOAD_EXAMPLES=yes` loads them at startup
 (a problem there - a name conflict, a read-only home - is a logged warning, never a startup failure; a malformed value
@@ -2441,7 +2447,7 @@ alone; deactivating the administrator stops them all.
 | Role | May |
 |---|---|
 | `owner` | everything, including administrators, re-encrypting stored passwords under a new key, applying a configuration file and forgetting a person's history |
-| `admin` | everything but administrators, re-encrypting passwords, applying a configuration file and forgetting history: connections, API keys and roles, saved queries, cache, examples, settings |
+| `admin` | everything but administrators, re-encrypting passwords, applying a configuration file, forgetting history and loading the examples (they make administrators): connections, API keys and roles, saved queries, cache, settings |
 | `developer` | saved queries and collections; read connections, history, the audit log and alerts; run SQL - but no API keys, no connection changes, and no moves that give a key or role new reach |
 | `auditor` | read only: queries, connections, API keys and roles, the audit log, history, alerts, instances, settings. No SQL at all |
 
@@ -3509,7 +3515,7 @@ and on a `jdbc` or `h2` connection a change to any table re-runs every live quer
 > process.
 
 `GET /api/v1/alerts` (admin only) lists what needs attention now, most severe first. The Console shows the same
-list on its Alerts screen, as a count on the bell in its header, and in Home's System health. Every alert is a live
+list on its Alerts screen, as a count on the bell in its header, and in the health line under Home's title. Every alert is a live
 condition, worked out afresh on each request - nothing is stored, and an alert disappears by itself once its cause
 does (a key extended, a connection fixed, a query sped up).
 
@@ -4279,10 +4285,11 @@ listed as a tool with `readOnlyHint: false` and `destructiveHint: true`. `execut
   the run is in history with `request` and `approved_by`; approvals and rejections are in the audit log.
 - `QUERYAPIGATE_CONSOLE_URL` (`https://data.example.com`) makes `approve_at` a full link; without it, it's the Console
   path.
-- **In the Console:** **Observability → Approvals**, with a count of the writes waiting in the sidebar; the link an
-  agent is given opens its request there - the agent, the SQL, the exact arguments, the row ceiling, when it
-  expires - with **Approve** and **Reject** (and a reason). The `writes_awaiting_approval` alert says when writes are
-  waiting, and the Agents screen counts each agent's write requests by how they ended.
+- **In the Console:** **Observability → Approvals**, with a count of the writes waiting on the tab, and on
+  **Observability** in the sidebar while no alert is open; the link an agent is given opens its request there - the
+  agent, the SQL, the exact arguments, the row ceiling, when it expires - with **Approve** and **Reject** (and a
+  reason). The `writes_awaiting_approval` alert says when writes are waiting, and the Agents screen counts each
+  agent's write requests by how they ended.
 - **Four eyes:** a write is never approved by the credential that asked for it (`own_write`) - give agents their own
   keys. An agent with 100 writes waiting is refused more (`too_many_pending_writes`).
 
@@ -4340,9 +4347,10 @@ The OAuth settings are under [Sign-in for AI clients](#sign-in-for-ai-clients-oa
 
 These show up as a read-only "MCP server" section on the Console's Settings screen (BACKLOG #54) - the effective
 value and whether it's the default, same as every other setting there. The Console also has a dedicated **MCP**
-screen (in the sidebar) for the operational view: **Check now** tries a TCP connection to that port on `127.0.0.1`
-(only when asked - `GET /api/v1/mcp/status`), **Tools** lists what `tools/list` returns in the current workspace
-(`GET /api/v1/mcp/tools`), and a connect snippet shows the URL and header a client needs. Both are worked out by the
+screen (in the sidebar) for the operational view, in three tabs: **Connect a client** shows the URL and header a
+client needs, **Reachability → Check now** tries a TCP connection to that port on `127.0.0.1` (only when asked -
+`GET /api/v1/mcp/status`), and **Tools** lists what `tools/list` returns in the current workspace
+(`GET /api/v1/mcp/tools`). Both are worked out by the
 REST server: the check only says whether *something* listens on that port on the same host, and the settings shown
 are the REST server's - an MCP process started with different variables isn't reflected. See
 [Check the MCP server from the Console](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/27-check-the-mcp-server-from-the-console.md).
@@ -4519,7 +4527,9 @@ version management, API key management, an audit log of administrative changes, 
 response inspection with a collapsible JSON tree for non-tabular results, a quick bar chart of any numeric
 result, and one-click "copy as curl" / "copy as TSV" for any result.
 
-The UI has a collapsible sidebar (Data, Access, Observability; `Ctrl`+`B` toggles it) and a read-only **Settings**
+The UI has a collapsible sidebar (`Ctrl`+`B` toggles it) of one entry per area - Home, Data, API, MCP server,
+Delivery, Access and Observability - each area's page with its screens as tabs (Data: Connections, CDC sources and
+Caching; Access: API keys, Roles, Access map, Workspaces and Administrators; ...), and a read-only **Settings**
 screen that shows every environment variable, its effective value and whether it was set or is the default (secrets are
 reported as configured or not, never shown), with a "Copy as .env" button. Theme, table density and the default
 result format are per-browser preferences.
@@ -4574,13 +4584,14 @@ Source: https://queryapigate.com/Guide.dc.html?d=EXAMPLES
 
 Four worked scenarios you can load, try and remove again - each a [collection](API.md#collections) of saved
 queries plus a [role](API.md#permission-roles-templates) shaped like the key that would front it - plus a fifth
-role that spans two of those collections at once. They show what QueryAPIGate is *for*: a named, small,
+role that spans two of those collections at once, and a [workspace](#6-a-teams-own-workspace---example-stores) of
+an example team's own, with members who sign in to it. They show what QueryAPIGate is *for*: a named, small,
 rate-limited surface over a database, instead of a hand-rolled controller.
 
 ~~~bash
 pip install queryapigate
-queryapigate examples load          # installs everything below, and prints a real API key per scenario -
-                                     # store them now, they cannot be shown again (see below)
+queryapigate examples load          # installs everything below, and prints a real API key per scenario and an
+                                     # admin token per example member - store them now, they cannot be shown again
 queryapigate serve                  # then open http://127.0.0.1:5000/console - a key from above is now required
 queryapigate examples unload        # removes exactly what `load` installed - nothing else
 ~~~
@@ -4597,13 +4608,15 @@ called `examples`.
 | | |
 |---|---|
 | `queryapigate examples load` | Install them. Idempotent: running it again changes nothing (no extra versions), and it finishes an interrupted load. |
-| `queryapigate examples unload` | Remove exactly what was installed - the queries, roles, keys, connection and database file. |
+| `queryapigate examples unload` | Remove exactly what was installed - the queries, roles, keys, connection and database file, and the example workspace's members, and the workspace itself unless something of yours is in it. |
 | `queryapigate examples status` | Say whether they are loaded (`Loaded`, `Partly loaded`, or `Not loaded`). |
 | `QUERYAPIGATE_LOAD_EXAMPLES=yes` | Load them at server start - for a container (`docker run -e QUERYAPIGATE_LOAD_EXAMPLES=yes -v qag:/data ...`). Idempotent across restarts. Unset, or `no`, leaves things as they are: it never removes anything - use `unload`. |
-| Admin UI | Once loaded, API Repository shows an "Example APIs are loaded" bar with **Remove examples** (and **Finish loading** after an interrupted load). Loading itself is the command above, the variable below or the API. |
-| `POST` / `DELETE` / `GET /api/v1/examples` | The same, over [HTTP](API.md#example-apis) (admin only). |
+| Admin UI | Once loaded, API Repository in the `default` workspace shows an "Example data is loaded" line with **Remove examples** (and **Finish loading** after an interrupted load). Loading itself is the command above, the variable below or the API. |
+| `POST` / `DELETE` / `GET /api/v1/examples` | The same, over [HTTP](API.md#example-apis). Loading and removing take a server-wide **owner** (the shared key is one): they make and remove administrators. |
 
-Everything installed is **marked `example`** (`"example": true` on each query, role, key and connection), and removal deletes exactly what is marked:
+Everything installed is **marked `example`** (`"example": true` on each query, role, key and connection; the example
+workspace and its administrators are marked by being made by `queryapigate-examples`, a name no administrator may
+take), and removal deletes exactly what is marked:
 
 - A query, role, key, connection or file of yours that merely shares a name is **never overwritten and never
   removed** - loading stops with a clear message and changes nothing until you rename it.
@@ -4724,6 +4737,39 @@ curl 'http://127.0.0.1:5000/q/example_all_rentals'           -H 'X-API-Key: <exe
 Granting a second collection to any role - yours or this one - works the same way: add its name to the role's
 `collections` list and every key created from that role gains it immediately.
 
+## 6. A team's own workspace - `example-stores`
+
+A server with several teams on it gives each a [workspace](adr/0023-workspaces.md) (experimental): its own
+connections, saved queries, keys and roles, and members who administer it and nothing else. The examples load one -
+the store operations team's - so you can see that without setting it up:
+
+| | |
+|---|---|
+| Its own API | An `examples` connection of its own (to the same example database - names are unique within a workspace, not across them), the `examples-stores` collection - `example_store_revenue` and `example_staff_activity` - and a role and key, both `example-stores`, `120/minute`. |
+| Its members | `example-owner` (owner: the workspace and who is in it), `example-developer` (its saved queries) and `example-auditor` (reads, runs no SQL). Each is an administrator with no server-wide role - only this membership - and gets a personal admin token (`qagadm_...`), shown once like the keys. |
+
+Sign in to the Console with a member's token and it is that workspace's alone: its two queries, its key, its
+connection - nothing of `default`'s. Sign in with the shared admin key instead and the workspace switcher under the
+wordmark moves between `default` and `example-stores`; the chip in the top bar says which one you are in.
+
+~~~bash
+curl 'http://127.0.0.1:5000/q/example_staff_activity?city=Berlin' -H 'X-API-Key: <example-stores secret>'  # 200
+curl 'http://127.0.0.1:5000/q/example_top_films'                   -H 'X-API-Key: <example-stores secret>'  # 404 - default's
+curl 'http://127.0.0.1:5000/w/example-stores/api/v1/queries'       -H 'X-API-Key: <example-owner token>'    # its queries
+curl 'http://127.0.0.1:5000/api/v1/queries'                        -H 'X-API-Key: <example-owner token>'    # 403 - no role in default
+~~~
+
+A key acts in its own workspace, so the `example-stores` key needs no `/w/...` in the path; an administrator names
+the workspace (`/w/example-stores/...`), as the Console does for them. Loading the examples is what turns
+workspaces on, so the server logs that this experimental feature is in use. The examples themselves are the
+server's, not a workspace's: `/api/v1/examples` loads, removes and reports `default`'s examples and this workspace
+together, whichever workspace it's asked from.
+
+`unload` removes the workspace's example queries, role, key and connection, its three members (their tokens and
+memberships with them), and then the workspace - unless something of yours is in it, which stays, with the
+workspace (`workspace_kept` in the API's answer). A deleted workspace's name is retired, not freed - its run
+history and audit entries still name it - but a later `load` brings the examples' own back.
+
 ## Things to try next
 
 - **Admin UI** (`/console`): the API Repository groups these by collection; **Move…** shows which keys would gain or lose
@@ -4799,17 +4845,17 @@ SQL editor, the demo video and the architecture.
 <p align="center">
   <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/home.png">
     <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/home.png"
-         alt="Home: stat tiles for connections, the API Repository, API keys, roles, requests and error rate, System health listing the current alerts (an expiring key, a key over its rate limit, a failing query), recent audit activity, quick actions, and recent ad-hoc and saved-query requests" width="820">
+         alt="Home: a health line under the title naming the most pressing alert, New connection, API Designer and New API beside it, five live tiles (requests, error rate, active queries, pool connections, rate limit rejections), links with counts to connections, APIs, API keys and roles, the eight most recent requests, and recent audit activity beside them" width="820">
   </a>
   <br>
-  <sub>Home: live totals, what needs attention, recent activity, and every recent request - saved APIs and ad-hoc SQL alike.</sub>
+  <sub>Home: its health in one line, live numbers, what is configured, and the latest requests - saved APIs and ad-hoc SQL alike - with recent activity beside them.</sub>
 </p>
 
 <table>
 <tr>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/sign-in.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/sign-in.png" alt="The Console's sign-in page: a centred card with the QueryAPIGate wordmark, the heading Sign in to the Console, a field for an admin token or API key, a Sign in button, and a note on where tokens come from">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/sign-in.png" alt="The Console's sign-in page: on the left a deep green panel with the QueryAPIGate mark and wordmark, the tagline Turn SQL into governed data access, three points (saved queries as REST endpoints, the same queries as MCP tools for AI agents, keys, roles, masking and a tamper-evident audit log) and this server's version and health; on the right the heading Sign in to the Console, a field for an admin token or API key with a show button, a Sign in button, a note that the token is kept for this tab only and where tokens come from, and links to the API reference and the documentation">
 </a>
 <br><sub>Signed out, a tab sees only the sign-in page - Sign in with SSO when it's set up, or an admin token</sub>
 </td>
@@ -4850,7 +4896,7 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="25%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png" alt="The API Repository: saved queries grouped into collapsible collections, each with its key count and Postman/Rename actions, beside the selected query's connection, collection, Run/SQL/History/Curl tabs and generated GET /q/ endpoint">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png" alt="The API Repository: one collection's saved queries, headed by its name, query count and a menu with its keys, Postman export and Rename, beside the selected query's one-line header, its connection, author and tags, a strip of run figures with a seven-day sparkline, the Run, SQL, History, Metrics, Access, Cache and Connect tabs, and the GET /q/ request row">
 </a>
 <br><sub>Every saved query becomes a documented REST endpoint - grouped into collections</sub>
 </td>
@@ -4925,9 +4971,9 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/settings.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/settings.png" alt="Settings: the server's effective configuration by section, and this browser's Appearance preferences - theme, font size, time zone, time format, table density and reduced motion">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/settings.png" alt="Settings, General tab: a tab per area with counts, a filter and an All / Changed switch, then Storage, Startup, Configuration file and Drivers - each setting's name, variable and description beside its value, the home folder tagged Set by env">
 </a>
-<br><sub>Settings: the server's effective configuration, read-only, plus per-browser appearance and editor preferences</sub>
+<br><sub>Settings: the server's effective configuration, read-only, a tab per area - what was changed is tagged and can be shown alone</sub>
 </td>
 </tr>
 </table>
@@ -5124,7 +5170,7 @@ load, remove or check the bundled example APIs (reporting, dashboard, export, pa
 
 #### `queryapigate examples load`
 
-install four worked example scenarios - queries in collections, roles, and a small generated SQLite database - all marked as examples; idempotent, never overwrites anything of yours
+install four worked example scenarios - queries in collections, roles, and a small generated SQLite database - and an example team's workspace with three members who sign in to it, all marked as examples; idempotent, never overwrites anything of yours
 
 | Argument | Meaning |
 |---|---|
@@ -11389,7 +11435,7 @@ an endpoint" screen - distinct from **API Repository**, which lists endpoints yo
 ## Step 3: Pick a connection and look at what's there
 
 A **connection** is a database this server can query. Every connection is listed on the **Connections** screen
-(in the sidebar, under **Data**). Right after `examples load` there's one, `examples`: the SQLite file that
+(**Data** in the sidebar, then its **Connections** tab). Right after `examples load` there's one, `examples`: the SQLite file that
 step 1 created, marked with an `example` badge. Your own databases join it there once you
 [connect them](02-connect-a-database.md).
 
@@ -11451,7 +11497,7 @@ parameter - a request with a rating outside that list gets rejected with a clear
 runs. See [How to use bound parameters safely](06-use-bound-parameters-safely.md) for every available rule
 (`min`/`max`, `pattern`, `default`, `required`, and more).
 
-Click **Save**. A toast confirms it, and **API Repository**'s query count in the sidebar increments - your
+Click **Save**. A toast confirms it, and the query count on the **API Repository** tab increments - your
 query is now a real, versioned, saved endpoint.
 
 ## Step 6: Call your new endpoint
@@ -11525,7 +11571,7 @@ and a schema browser: [Connect to Trino](61-connect-to-trino.md) (experimental).
 
 ## Two ways to add a connection
 
-**Admin UI**: open **<http://127.0.0.1:5000/console>**, go to **Connections** (under **Data** in the sidebar),
+**Admin UI**: open **<http://127.0.0.1:5000/console>**, go to **Data** in the sidebar (it opens on its **Connections** tab),
 click **New connection**, fill in the form, **Test** it, then **Save**.
 
 [![The New connection form open beside the Connections list: name orders, database type postgres, host orders-db.internal, port 5432, user reporting, a password field, default database orders, a Load databases button, an Active checkbox, Test connection, and Cancel and Create buttons](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-02-new-connection.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-02-new-connection.png)
@@ -11972,8 +12018,8 @@ Source: https://queryapigate.com/Guide.dc.html?g=05-try-the-built-in-example-api
 
 **Time:** 2 minutes to load, as long as you like to explore. **You'll end up with:** four realistic,
 fully-worked example APIs - reporting, a live dashboard, a bulk export, and a partner integration - each
-with its own scoped key, running against a small generated database. No external database, no config
-file to write by hand.
+with its own scoped key, running against a small generated database, and an example team's workspace with
+members who sign in to it. No external database, no config file to write by hand.
 
 This is the fastest way to see what a finished, production-shaped setup looks like before building your
 own - real collections, real roles, real per-scenario API keys, real run history, not a placeholder.
@@ -11986,19 +12032,25 @@ QUERYAPIGATE_API_KEY=demo-key queryapigate examples load
 
 ```
 Loaded the example APIs: 11 queries in 4 collections, 5 roles, and the 'examples' connection.
+And the 'example-stores' workspace (experimental): 2 queries of its own and 3 members (example-owner, example-developer, example-auditor).
 Example API keys (store these now - they cannot be shown again):
   example-dashboard: sk_...
   example-executive: sk_...
   example-export: sk_...
   example-partner: sk_...
   example-reporting: sk_...
+  example-stores: sk_...  (workspace example-stores)
+Admin tokens for the 'example-stores' workspace's members - sign in to the Console with one (store these now - they cannot be shown again):
+  example-auditor (auditor): qagadm_...
+  example-developer (developer): qagadm_...
+  example-owner (owner): qagadm_...
 Try:  queryapigate serve   then open /console, or  curl http://127.0.0.1:5000/q/example_top_films -H 'X-API-Key: <one of the secrets above>'
 Watch it live:  curl -N http://127.0.0.1:5000/events -H 'X-API-Key: <one of the secrets above>' (then call a query in another terminal to see the event arrive)
 Remove them again with:  queryapigate examples unload
 ```
 
-Copy those five secrets somewhere now - like any API key, they're generated fresh and shown exactly once;
-there's no way to retrieve them again later, only to remove the keys and start over. Setting
+Copy those six keys and three tokens somewhere now - like any API key or admin token, they're generated fresh
+and shown exactly once; there's no way to retrieve them again later, only to remove the examples and start over. Setting
 `QUERYAPIGATE_API_KEY=demo-key` first gives you an admin key too - the moment any key exists, the server
 requires one for every request, examples included.
 
@@ -12033,6 +12085,14 @@ traffic would realistically need - e.g. `example-export`'s key is capped at 20 r
 export isn't meant to be polled), plus a fifth, `example-executive`, granted *both* the reporting and
 dashboard collections at once - the one thing none of the other four shows on its own: a role reaching
 several collections together, not just one.
+
+**An example team's workspace, `example-stores`** - a [workspace](../documentation/adr/0023-workspaces.md)
+(experimental) is how one server serves several teams: each has its own connections, queries and keys, and members
+who administer it and nothing else. This one is the store operations team's - its own `examples` connection, the
+`examples-stores` collection (`example_store_revenue`, `example_staff_activity`) and an `example-stores` key - with
+three members: `example-owner`, `example-developer` and `example-auditor`. Sign in to the Console with one of their
+tokens and you see that workspace alone, as their role allows; sign in with `demo-key` and the workspace switcher
+under the wordmark moves between `default` and `example-stores`. [Give each team its own workspace](60-give-each-team-its-own-workspace.md) sets one up for real.
 
 **Seeded run history** - each query already has realistic-looking (synthetic, clearly not real traffic)
 execution history, so the admin UI's History tab, Home tab and requests-per-day charts show something
@@ -12077,14 +12137,14 @@ Open **<http://127.0.0.1:5000/console>**. Two things worth noticing right away:
   numbers - total runs, success rate, average duration, a requests-per-day bar chart - from the seeded
   history above, with no need to call it yourself first.
 
-[![API Repository with the example APIs loaded: the banner saying 11 queries in 4 collections, 5 roles and an examples connection are loaded, with a Remove examples button; the examples-reporting collection open on the left, and example_top_films on the right with its total runs, success rate, durations and a requests-per-day chart](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)
+[![API Repository with the example APIs loaded: a line saying example data is loaded, 11 queries in 4 collections, with What's included and Remove examples; the examples-reporting collection open on the left, and example_top_films on the right with its total runs, success rate, average duration, last run and a seven-day requests sparkline](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)
 
-*API Repository with the examples loaded - the banner with Remove examples, and a query already showing its seeded runs.*
+*API Repository with the examples loaded - the line with Remove examples, and a query already showing its seeded runs.*
 
-From there, the same tabs work as they would for a query you wrote yourself: **SQL** (the query text),
-**History** (every run, seeded or real), **Curl**/**CLI** (copy-pasteable commands), **API Keys**/**Roles**
-(which of the five keys can reach this specific query), **Access**, **Cache** (for the dashboard scenario's
-`cache_ttl=30` queries), **Metrics**. Visit **Access map** (under **Access** in the sidebar) to see all
+From there, the same tabs work as they would for a query you wrote yourself: **Run**, **SQL** (the query text),
+**History** (every run, seeded or real), **Metrics**, **Access** (which of the five keys and roles can reach this
+specific query, and its query flow), **Cache** (for the dashboard scenario's `cache_ttl=30` queries) and **Connect**
+(copy-pasteable curl and CLI commands, and the query as an MCP tool). Visit **Access map** (a tab of **Access**, in the sidebar) to see all
 five keys and every query they reach laid out at once - the fastest way to build intuition for how
 `connections`/`queries`/`collections` grants actually compose, before designing your own.
 
@@ -12099,7 +12159,7 @@ queryapigate examples unload
 ```
 
 ```
-Removed 11 example queries, 5 roles, 5 API keys and the connection.
+Removed 13 example queries, 6 roles, 6 API keys, 3 administrators and the connection, and the example-stores workspace.
 ```
 
 Removes exactly what was marked as an example - nothing you've added yourself, even if it happens to share
@@ -12872,11 +12932,11 @@ you can hand to a teammate without them writing a single request by hand.
 
 ## From the admin UI
 
-Open **API Repository**, click **Collections**, pick a collection, then click **Postman** (next to the key
-count and **Rename**, in the collection's own query list) - downloads a `.json` file ready to import into
-Postman (File → Import).
+Open **API Repository**, open a collection (the back arrow above the query list shows them all), then choose
+**Download Postman collection** from the collection's **⋯** menu (beside its name, with the keys granted it and
+**Rename…**) - downloads a `.json` file ready to import into Postman (File → Import).
 
-[![API Repository with a collection open: above its query list, the key count, a Postman link and Rename](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)
+[![API Repository with a collection open: above its query list, the collection's name, its query count and its ⋯ menu](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png)
 
 *A collection open in API Repository - Postman sits beside the key count and Rename.*
 
@@ -14385,7 +14445,7 @@ allows the write - and then a person approves each write before it runs. See
 
 **Hiding a query from agents while it keeps serving REST.** A saved query carries an `mcp` flag (default on). Turn it
 off and the query is no longer listed or callable as an MCP tool - a call by name is refused with `mcp_disabled` -
-but it still answers over REST exactly as before. Toggle it in the Console on the API Repository's **MCP** tab (it
+but it still answers over REST exactly as before. Toggle it in the Console under the API Repository's **Connect → MCP** (it
 takes effect at once, no new version), set `"mcp": false` in the query definition when you save it, or
 `PATCH /api/v1/queries/{name}/versions/{version}` with `{"mcp": false}`. Use it for queries that are fine for your
 apps but you don't want an agent reaching for.
@@ -14401,10 +14461,10 @@ queries, nothing ad hoc, and can't reach anything outside that collection even i
 
 ## Check it from the admin UI
 
-**Settings > MCP server** shows the configured port, an on-demand **Check now** reachability probe (a
-real TCP connect to that port - never run automatically), and a live **Tools** panel listing exactly what
-`tools/list` currently returns for an unrestricted caller - useful for confirming what's actually exposed
-without needing an MCP client at all.
+The **MCP server** screen has an on-demand **Check now** reachability probe (a real TCP connect to the
+configured port - never run automatically), and a live **Tools** tab listing exactly what `tools/list`
+currently returns for an unrestricted caller - useful for confirming what's actually exposed without needing
+an MCP client at all. **Settings → MCP server** shows the port and the rest of its settings, read-only.
 
 ## Next steps
 
@@ -14668,13 +14728,14 @@ Source: https://queryapigate.com/Guide.dc.html?g=27-check-the-mcp-server-from-th
 without installing an MCP client.
 
 `queryapigate mcp` is a separate process from the server that serves the Console, so the Console can't know about it
-on its own. The **MCP** screen in the sidebar asks on request - and lists the tools a client would see.
+on its own. The **MCP** screen in the sidebar asks on request - and lists the tools a client would see. It has three
+tabs: **Connect a client**, **Reachability** and **Tools**. A link can open one: `/console/mcp?tab=tools`.
 
 ## What the MCP screen shows
 
-[![The MCP server screen: the Connect a client snippet for Claude Desktop, Reachability with a Check now button, and the Tools a client sees - each saved query with its kind, parameters, description and MCP activity](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)
+[![The MCP server screen on its Tools tab, beside the Connect a client and Reachability tabs: the tools a client sees - each saved query with its kind, parameters, description and MCP activity](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)
 
-*The MCP screen: the connect snippet, Check now, and the tools.*
+*The MCP screen's Tools tab.*
 
 **Connect a client** - the config an MCP client needs: the server's URL and a scoped API key as the `X-API-Key`
 header - the same one-entry snippet you paste into Claude Desktop's config.
@@ -15071,7 +15132,7 @@ QUERYAPIGATE_HOME=/srv/queryapigate queryapigate export example_rentals_since \
 - **`--param name=value`** (repeatable) supplies parameters, validated by the query's rules as over REST;
   `--connection` overrides the query's connection; `--timeout` overrides `QUERYAPIGATE_QUERY_TIMEOUT`.
 
-The exact command for any query, with its parameters filled in, is on its **CLI** tab - see
+The exact command for any query, with its parameters filled in, is under its **Connect → CLI** - see
 [Get the exact CLI command for a saved query](31-get-the-cli-command-for-a-query.md).
 
 ## Step 2: Know how it fails
@@ -15211,9 +15272,9 @@ Source: https://queryapigate.com/Guide.dc.html?g=31-get-the-cli-command-for-a-qu
 **Time:** 2 minutes. **You'll end up with:** a ready-to-run `queryapigate export` command for one saved query - its
 name, parameters and a dated output path filled in - copied from the Console instead of written by hand.
 
-## Step 1: Open the query's CLI tab
+## Step 1: Open the query's CLI command
 
-**API Repository → (the query) → CLI**. For `example_rentals_since` from the
+**API Repository → (the query) → Connect → CLI**. For `example_rentals_since` from the
 [example APIs](05-try-the-built-in-example-apis.md):
 
 ```bash
@@ -15225,9 +15286,9 @@ queryapigate export 'example_rentals_since' \
 
 **Copy command** puts it on the clipboard.
 
-[![example_rentals_since in API Repository with its CLI tab open: queryapigate export 'example_rentals_since' --param 'since=2000-01-01' --format csv --out '/exports/example_rentals_since_{date}.csv'](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)
+[![example_rentals_since in API Repository with Connect open on CLI: queryapigate export 'example_rentals_since' --param 'since=2000-01-01' --format csv --out '/exports/example_rentals_since_{date}.csv'](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)
 
-*The CLI tab of `example_rentals_since`.*
+*Connect → CLI for `example_rentals_since`.*
 
 How each line is built:
 
@@ -15256,7 +15317,7 @@ so the file outlives the container).
 
 ## The same, for curl
 
-The **Curl** tab next to it gives the equivalent HTTP request - the same parameters, against `/q/<name>` with an API
+**curl**, beside it under **Connect**, gives the equivalent HTTP request - the same parameters, against `/q/<name>` with an API
 key. For an export, add `stream=true` so the whole result comes back in one response instead of a page:
 
 ```bash
@@ -16672,8 +16733,8 @@ In Docker: `docker compose exec queryapigate queryapigate admins create alice --
 days unless you pass `--expires YYYY-MM-DD` (or `never`, for automation that rotates its own).
 
 Alice signs in by pasting the token into the Console's sign-in page, the first thing a tab without one sees - the
-sidebar then says **Signed in as alice · Owner**, and **Sign out** beside it ends that - or by sending it as
-`X-API-Key`:
+account button at the foot of the sidebar then says **alice**, *Owner · this tab*, and **Sign out** in its menu ends
+that - or by sending it as `X-API-Key`:
 
 ```bash
 curl http://127.0.0.1:5000/api/v1/me -H 'X-API-Key: qagadm_9-2f...'
@@ -17682,8 +17743,8 @@ Experimental: Console sign-in through SSO (QUERYAPIGATE_SSO_CLIENT_ID, QUERYAPIG
   than once (`admin=qag-admins,admin=platform`). Someone in several gets the most capable.
 - Everything must be `https://` (only `localhost` may be plain HTTP), and the Console must be reached over HTTPS: the
   session cookie is `Secure`. Put the server behind [a reverse proxy with real TLS](23-put-it-behind-a-reverse-proxy.md).
-- Anything half-set stops startup, saying what's missing. **Settings → Console sign-in (SSO)** shows what's in use -
-  the secret only as "configured".
+- Anything half-set stops startup, saying what's missing. **Settings → Sign-in**, under *Console sign-in (SSO)*, shows
+  what's in use - the secret only as "configured".
 
 ## Step 3: Sign in
 
@@ -17704,7 +17765,8 @@ The cookie alone is not enough - the same request without the CSRF token gets `4
 {"actor": "alice", "via": "sso", "action": "sign_in", "target": "alice", "changes": {"role": "admin", ...}}
 ```
 
-and every change she makes says `"via": "sso"`. **Sign out** ends the session here and at the provider.
+and every change she makes says `"via": "sso"`. **Sign out**, in the account menu at the foot of the sidebar, ends the
+session here and at the provider.
 
 ## Step 4: Someone with no role
 
@@ -17879,7 +17941,7 @@ close_ticket {"id": 2}
 ```
 
 Nothing has changed yet. The agent shows its user the link; it opens on the Console's **Approvals** screen
-(Observability → Approvals, with a count in the sidebar): who asked, the query, the SQL, **the exact arguments**, at
+(Observability → Approvals, with a count on the tab and on Observability in the sidebar): who asked, the query, the SQL, **the exact arguments**, at
 most how many rows, when it expires - **Approve**, or **Reject** with a reason the agent is told. Owners and admins
 can decide (`writes.approve`); here, maria:
 
@@ -18143,10 +18205,10 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_SERVICE_NAME=queryapigate
   gunicorn --bind 127.0.0.1:5000 --workers 1 --worker-class gthread --threads 8 "queryapigate.app:create_app()"
 ```
 
-**Settings → Tracing** shows the endpoint, the service name and the sampler. Every other
-OpenTelemetry variable works as it does for any service (`OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS` for
-a backend's token, ...). Without the extra installed, setting the endpoint stops the server: *An OTLP endpoint is set
-... run `pip install "queryapigate[otel]"`*.
+**Settings → Observability**, under *Tracing (OpenTelemetry)*, shows the endpoint, the service name and the sampler.
+Every other OpenTelemetry variable works as it does for any service (`OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_EXPORTER_OTLP_HEADERS` for a backend's token, ...). Without the extra installed, setting the endpoint stops the
+server: *An OTLP endpoint is set ... run `pip install "queryapigate[otel]"`*.
 
 ## Step 3: Call it from inside your app's trace
 

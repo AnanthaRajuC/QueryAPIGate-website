@@ -90,7 +90,7 @@ allows the write - and then a person approves each write before it runs. See
 
 **Hiding a query from agents while it keeps serving REST.** A saved query carries an `mcp` flag (default on). Turn it
 off and the query is no longer listed or callable as an MCP tool - a call by name is refused with `mcp_disabled` -
-but it still answers over REST exactly as before. Toggle it in the Console on the API Repository's **MCP** tab (it
+but it still answers over REST exactly as before. Toggle it in the Console under the API Repository's **Connect → MCP** (it
 takes effect at once, no new version), set `"mcp": false` in the query definition when you save it, or
 `PATCH /api/v1/queries/{name}/versions/{version}` with `{"mcp": false}`. Use it for queries that are fine for your
 apps but you don't want an agent reaching for.
@@ -106,10 +106,10 @@ queries, nothing ad hoc, and can't reach anything outside that collection even i
 
 ## Check it from the admin UI
 
-**Settings > MCP server** shows the configured port, an on-demand **Check now** reachability probe (a
-real TCP connect to that port - never run automatically), and a live **Tools** panel listing exactly what
-`tools/list` currently returns for an unrestricted caller - useful for confirming what's actually exposed
-without needing an MCP client at all.
+The **MCP server** screen has an on-demand **Check now** reachability probe (a real TCP connect to the
+configured port - never run automatically), and a live **Tools** tab listing exactly what `tools/list`
+currently returns for an unrestricted caller - useful for confirming what's actually exposed without needing
+an MCP client at all. **Settings → MCP server** shows the port and the rest of its settings, read-only.
 
 ## Next steps
 
