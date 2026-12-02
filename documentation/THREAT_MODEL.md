@@ -292,6 +292,9 @@ What remains:
 - **Inference.** A caller that writes SQL can filter and group on a masked column (`WHERE email LIKE 'a%'`, `GROUP BY
   email`) - masking hides values in results, not answers about them. For callers near sensitive data, especially AI
   agents, grant saved queries only, or `allowed_tables` on a view that leaves the column out.
+- **Cursors would be an oracle - so they're refused.** A keyset-paged query's cursor (`?cursor=`) is a `WHERE` on
+  its values: sent on a column masked for the caller, it would bisect what masking hides. No cursor is given to such
+  a caller, and one sent is `400 cursor_unavailable`; `?page=` still pages it.
 - **Hashes show equality.** `hash` is keyed (HMAC; the key never leaves the server), so a guessed value can't be
   hashed and compared, but equal values give equal codes - by design, for grouping and joining.
 - **Tracing is only as good as the parser.** A construct sqlglot reads wrongly, rather than not at all, could trace a
@@ -630,6 +633,12 @@ is the deployer's choice (`QUERYAPIGATE_HSTS_MAX_AGE`), sent only over HTTPS. `/
 loads one exact Swagger UI release with Subresource Integrity hashes and a CSP allowing only those files: a compromised
 CDN, or a bad release of the library, can't run script there. The Console bundles everything it runs.
 
+**Compression** (`QUERYAPIGATE_COMPRESSION`, gzip by default) is what BREACH reads secrets through: an attacker who
+can add text to a compressed HTTPS response and watch its size learns, byte by byte, a secret in the same response. So
+the responses that carry a secret shown once - a new key, an administrator's token, a CDC source's secret, the example
+keys - are never compressed, nor is the Console's sign-in (`/auth/`). Query results are compressed: a value in them is
+data the caller may read anyway. A deployer for whom that isn't enough sets it `off`.
+
 **Tracing** (ADR 0010, stable since 0.50, off unless an OTLP endpoint is set) sends spans to a collector the deployer runs.
 Its readers are treated like the audit log's: no data access. So spans carry the route, the saved query's name and
 the row count - never a parameter value, row, statement, header or credential, and not exception messages, which can
@@ -806,6 +815,13 @@ left at its default of `0` with a direct-connecting client, or set to the actual
 getting this wrong in either direction lets a client forge its apparent IP and evade both the rate limiter
 and `allowed_ips` checks.
 
+A bucket starts full, so without a burst a caller can spend a whole period's budget at once - a `1000/hour` key, 1000
+calls in a second, all on the database. A burst (`rate_limit_burst` on a key or role, `QUERYAPIGATE_RATE_LIMIT_BURST`
+server-wide) is the bucket's size: what a caller can send at once, refilled at the limit's rate. It's counted in the
+same Redis bucket by the same script in Python and the data plane, with the burst in the bucket's key, so buckets of
+different sizes are never counted together. A stored burst that no longer fits its limit is read as none - the whole
+count, never a bigger bucket.
+
 
 A rate limit counts calls, not what they cost, so a key under its rate can still hold every pooled connection with
 slow queries and starve everyone sharing them. A key's or role's own `max_concurrent`, `query_timeout` and `max_rows`
@@ -815,6 +831,23 @@ a crashed process can't hold a caller's slots forever; without Redis, per proces
 cap a caller's calls and rows per day or month. They're a contract's meter, not a hard security
 boundary: a caller overshoots by its calls in flight, and with several instances but no Redis by up to a quota per
 instance in a short burst. `max_concurrent` and the rate limit are what bound a burst.
+
+A saved query can also carry limits of its own - `max_concurrent`, `rate_limit` and its burst - counted across every
+caller, administrators too, so a heavy query can be protected whoever calls it rather than through every key that can
+reach it. They're counted only for the run that reaches the database, never for a cached answer or a schema lookup on
+the way, and a query with them is never planned for the data plane, so Python counts every call. They're kept by a new
+version or a configuration file that leaves them out: lifting one takes an explicit `null`, which is audited
+(`set_query_limits`).
+
+**Request bodies are capped.** A body is read whole and parsed, which takes about three times its size in memory, so
+one large request could take a process down. Every endpoint refuses a body over `QUERYAPIGATE_MAX_REQUEST_BYTES`
+(32 MiB) with 413, before reading it when it states its length. A query call - `/q/`, `/execute_sql`,
+`/execute_mongo` and the MCP server, which every key can make - is held to `QUERYAPIGATE_MAX_QUERY_REQUEST_BYTES`
+(1 MiB). A chunked query call, which states no length, is read up to that cap and refused past it. A body is read only
+once the caller is authenticated, except the signed CDC ingest, which reads at most its own 8 MiB. The data plane reads
+at most 64 KiB of a `/q/` call itself, the floor of both settings, and streams anything larger to Python. Before
+2026-12-01 nothing capped a body but the ingest's: on 0.53.0, a 1 GB body to `/execute_sql` from any key took the
+process to 2.9 GB.
 
 *Reviewed for 0.30 (ADR 0017).* Looked at: who sets a quota (`access.write`, never the caller; a configuration
 file's role through the same validation); that it's checked before the response cache, so a cached answer counts and

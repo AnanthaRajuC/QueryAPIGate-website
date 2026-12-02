@@ -601,6 +601,15 @@ export const guides = [
   "time": "30 min",
   "timeMin": 30,
   "outcome": "An app's product screen that shows a price and stock, and updates within about a second when that row changes in PostgreSQL - changed by any application, not only through QueryAPIGate. No polling, and no change to the saved query the app already calls."
+ },
+ {
+  "num": "68",
+  "slug": "68-generate-a-typed-client",
+  "title": "Generate a typed client from your saved queries",
+  "cat": "Queries",
+  "time": "10 min",
+  "timeMin": 10,
+  "outcome": "TypeScript types for a saved query's rows, generated from your own server, so a column renamed in the query fails to compile in the application that reads it - not in production."
  }
 ];
 

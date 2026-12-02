@@ -760,6 +760,14 @@
   "url": "Guide.dc.html?g=67-push-new-results-when-the-data-changes"
  },
  {
+  "key": "g=68-generate-a-typed-client",
+  "title": "Guide 68: Generate a typed client from your saved queries",
+  "kind": "how-to",
+  "cat": "Queries",
+  "md": "how-to/68-generate-a-typed-client.md",
+  "url": "Guide.dc.html?g=68-generate-a-typed-client"
+ },
+ {
   "key": "p=pushed-when-the-data-changes",
   "title": "Pushed when the data changes",
   "kind": "blog",
