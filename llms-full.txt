@@ -1886,12 +1886,13 @@ tag.
 | `DELETE /api/v1/queries/{name}` | Delete it and every version. |
 | `POST /api/v1/queries/{name}/versions` | Add a version: a draft unless `"publish": true`. The published version keeps serving. A body without `mcp` keeps the query's own - its published version's, or else its newest one's - since it's switched in place, below; `mask` is the body's, like every other field. |
 | `GET /api/v1/queries/{name}/versions/{n}` | One version. |
-| `PATCH /api/v1/queries/{name}/versions/{n}` | Change its `cache_ttl` or `mcp` (MCP-tool exposure) in place - not a new version. |
+| `PATCH /api/v1/queries/{name}/versions/{n}` | Change its `cache_ttl`, `mcp` (MCP-tool exposure) or `record_parameters` (whether run history keeps each run's parameter values, off by default; audited as `set_record_parameters`) in place - not a new version. A new version keeps the query's `record_parameters` unless it says otherwise. |
 | `DELETE /api/v1/queries/{name}/versions/{n}` | Delete one version; see [Drafts and publishing](#drafts-and-publishing) for what happens to the published one. |
 | `POST /api/v1/queries/{name}/publish` | `{"version": n}`: publish a draft, or an older version to roll back. |
 | `POST /api/v1/queries/{name}/unpublish` | Stop serving it; every version is kept. |
 | `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables. |
-| `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. |
+| `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. A run of a version with `record_parameters` on carries `parameters`, the values it was bound with (text cut at 200 characters); no run keeps them otherwise ([Data protection](DATA_PROTECTION.md)). |
+| `GET /api/v1/queries/{name}/stats` | Its figures from every run counted, by the hour: `runs`, `errors`, `avg_duration_ms`, `max_duration_ms`, `avg_rows` (per successful run), `last_run_at`, `days` (runs and errors per day, in the server's time zone), `last_24_hours`, and `since`, the first hour counted. `version` for one version; every version without it. History keeps each version's newest runs (`QUERYAPIGATE_HISTORY_LIMIT`, 50) or a sample of them (`QUERYAPIGATE_HISTORY_SAMPLE_RATE`), so totals are read here, not from it: every run is counted, sampled out or not, served by Python or a data plane. Kept 400 days; counting starts at the upgrade to 0.55, from the runs history held then. |
 | `POST /api/v1/queries/validate` | Check a definition without saving it. Returns every problem found, the parameters the SQL uses and the tables it reads. |
 
 v1 names fields for what they are: `sql` (not `sql_query`), `parameters` (not `query_parameters`), and no
@@ -1993,6 +1994,7 @@ and those `workspaces`.
 | `GET /api/v1/collections` | Every collection by `name`, with its `queries` and the `keys` and `roles` whose grants reach it; `uncollected` lists the queries in none. File a query under one with `PATCH /api/v1/queries/{name}`. |
 | `PATCH /api/v1/collections/{name}` | Rename it: `{"name": "new"}`. Grants follow, and nobody's access narrows part-way. Into an existing collection only with `"merge": true` (409 `collection_exists` otherwise), which also finishes a rename that was interrupted. |
 | `GET /api/v1/collections/{name}/postman` | The collection as a Postman Collection v2.1 file. It holds no key. |
+| `POST /api/v1/collections/import` | A collection bundle - `{"bundle": {...}, "on_conflict": "fail", "collection": null, "dry_run": false}` - imported as `queryapigate collection import` does: checked whole, then all or nothing (409 `query_exists` on a conflict). The answer lists each query with what happens to it (`created`, `new_version`, `skipped`, `conflict`), the connections not defined here, and the keys and roles gaining access. `dry_run: true` answers that and writes nothing, reporting a conflict instead of refusing it. See [Exporting and importing a collection](#exporting-and-importing-a-collection). |
 | `GET /api/v1/examples` | Whether the [example APIs](EXAMPLES.md) are installed: `loaded`, or `partial` after an interrupted load, and what they are. |
 | `POST /api/v1/examples` | Install them, the example workspace and its members too (idempotent; completes an interrupted load). The example keys' secrets and the members' admin tokens are in the response, shown this once. 409 `examples_conflict`, changing nothing, if something that isn't an example holds one of their names. A server-wide owner's. |
 | `DELETE /api/v1/examples` | Remove exactly what is marked as an example, and the example workspace unless something of yours is in it (`workspace_kept`). `keys_still_granted` names other keys granted an example collection, whose grant now reaches nothing. A server-wide owner's. |
@@ -2161,6 +2163,20 @@ Each query is written atomically and audited as a `save_query` with `"source": "
 part-way, re-run with `--on-conflict skip` to finish. `--collection NAME` imports into a different collection
 than the bundle's. Like `queryapigate export`, it runs in-process against `QUERYAPIGATE_HOME` with the same reach
 as the admin key - no server needs to be running.
+
+**Over the API and in the Console.** `POST /api/v1/collections/import` takes the same bundle, with `on_conflict`,
+`collection` and `dry_run` as the command line's options (`queries.write`). With `"dry_run": true` it answers what
+would happen to each query - `created`, `new_version`, `skipped` or `conflict` - and reports a conflict rather than
+refusing it, so it can be shown first. Filing new queries in a collection that API keys or roles are granted gives
+them reach they don't have now, so that takes `access.write` (owners and admins), as moving a query in does; the
+answer's `gaining_access` names them. The audit log records an `import_collection` entry with the counts, beside each
+query's `save_query`. In the Console, **API Repository → Import collection** picks the file, shows that preview,
+asks what to do with queries that already exist, and imports.
+
+~~~sh
+curl -X POST localhost:5000/api/v1/collections/import -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d "{\"bundle\": $(cat reporting.json), \"on_conflict\": \"skip\", \"dry_run\": true}"
+~~~
 
 ## Configuration as code
 
@@ -9556,10 +9572,14 @@ QueryAPIGate sits between callers and databases. **The rows a query returns pass
 streamed or paged to the caller, after [column masking](API.md#column-masking), and written nowhere - with two
 exceptions you turn on: the [response cache](#the-response-cache-and-redis) and [exports](#where-data-is-sent).
 
-**Parameter values aren't kept either.** A saved query's parameters are bound, not written into the SQL; run history
-records which query ran and with which parameter *names*, never their values; traces never hold a value
-([ADR 0010](adr/0010-tracing-and-security-headers.md)); the access log leaves the query string out
-(`QUERYAPIGATE_ACCESS_LOG_QUERY`, below).
+**Parameter values aren't kept either, unless you ask for them per query.** A saved query's parameters are bound, not
+written into the SQL; run history records which query ran, never its values - except for a saved query whose version
+has `record_parameters` on (off by default; the **Keep each run's parameter values** switch on its History tab): then
+each run's entry keeps the values it was given, text cut at 200 characters, as long as the entry is kept, and the
+event log carries them with the run. Turn it on only for queries whose parameters aren't personal data, or that you
+need to debug and may keep. Erasing a caller (`DELETE /api/v1/history?caller=`) erases their runs with the values.
+Traces never hold a value ([ADR 0010](adr/0010-tracing-and-security-headers.md)); the access log leaves the query
+string out (`QUERYAPIGATE_ACCESS_LOG_QUERY`, below).
 
 ## Personal data it handles
 
@@ -9582,7 +9602,8 @@ role's capabilities allow ([Administrators and admin roles](API.md#administrator
 | `saved_queries`, `saved_query_versions` | Saved queries and every version: SQL, parameters, descriptions, the author's name | Author | Until deleted | `queries.read` |
 | `descriptions` | Descriptions of tables and columns, and who wrote each | Administrator's name | Until changed | `connections.read`; agents |
 | `query_result_columns` | Each saved query version's result columns and their types (ADR 0034): names and types, never values | - | Until the version is deleted | `queries.read`; callers of the query, in `/openapi.json`, MCP and `/catalog` |
-| `execution_history` | Each run: when, which query and version, the caller, the transport, rows, time, status, QueryAPIGate's error message; an ad-hoc run's parameter *names* and its SQL as `QUERYAPIGATE_HISTORY_ADHOC_SQL` says (`text`, `hash`, `none`) | Caller | The newest `QUERYAPIGATE_HISTORY_LIMIT` runs per version and `QUERYAPIGATE_HISTORY_ADHOC_LIMIT` ad-hoc runs - or `QUERYAPIGATE_HISTORY_RETENTION_DAYS` days; `QUERYAPIGATE_HISTORY_SAMPLE_RATE` keeps only a share | `observe` |
+| `query_run_hours` | Each saved query version's runs counted by the hour: how many, how many failed, their durations and rows - what the Console's figures for a query are read from | - | 400 days, or until the version is deleted | `queries.read` |
+| `execution_history` | Each run: when, which query and version, the caller, the transport, rows, time, status, QueryAPIGate's error message; an ad-hoc run's parameter *names* and its SQL as `QUERYAPIGATE_HISTORY_ADHOC_SQL` says (`text`, `hash`, `none`); a saved query's parameter *values* only when its version has `record_parameters` on | Caller; parameter values, when kept, may be personal | The newest `QUERYAPIGATE_HISTORY_LIMIT` runs per version and `QUERYAPIGATE_HISTORY_ADHOC_LIMIT` ad-hoc runs - or `QUERYAPIGATE_HISTORY_RETENTION_DAYS` days; `QUERYAPIGATE_HISTORY_SAMPLE_RATE` keeps only a share | `observe` |
 | `events` | The event log (ADR 0020): each run as `/events` sends it - the same fields as its `execution_history` entry, every run whatever the sample rate | Caller | `QUERYAPIGATE_EVENTS_RETENTION_HOURS` (24 by default) | Each key its own events, through `/events`; the admin key every one |
 | `usage_counters` | Calls and rows per caller per day and month (quotas, ADR 0011) | Caller | 400 days | `observe` |
 | `audit_log`, `audit_chain`, `audit_delivery` | Every administrative change: who, how they signed in, what changed (passwords only as "changed"); its hash chain; how far each SIEM output has got | Administrator's name | The newest `QUERYAPIGATE_AUDIT_LOG_LIMIT` entries - more while a SIEM output is behind | `observe` |
@@ -14165,12 +14186,13 @@ curl -X POST http://127.0.0.1:5000/api/v1/api-keys -H 'X-API-Key: demo-key' -H '
 The key works **through the end of that day** (23:59:59, server time) and is refused from the next. Only a date is
 accepted - `"31/12/2026"` gets `400`: *expires_at must be a date in YYYY-MM-DD format, or null for no expiry*.
 
-In the Console, the API key form has an **Expires** date field. A key created from a [role](15-create-a-role.md) can
-have its own expiry too: `{"name": "acme", "role": "partner", "expires_at": "2026-12-31"}`.
+In the Console, the **New API key** screen (API keys → New API key) has an **Expires** date field beside the name, and
+a key's Edit has it too. A key created from a [role](15-create-a-role.md) can have its own expiry as well:
+`{"name": "acme", "role": "partner", "expires_at": "2026-12-31"}`.
 
-[![The New API key form scrolled to its last fields - quota, rate limit and allowed IPs above - and the Expires date field filled in, with the hint: valid through the end of this date, leave blank for no expiry](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)
+[![The New API key screen: its Key section with the name acme-reporting and the Expires date filled in beside it, with the hint: valid through the end of this date, blank for never; the summary beside the form says when it expires](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)
 
-*The Expires field at the end of the new-key form.*
+*The Expires field beside the key's name, and the summary saying when it expires.*
 
 ## What an expired key gets
 
@@ -15701,7 +15723,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: export
-              image: ghcr.io/anantharajuc/queryapigate:0.53.0
+              image: ghcr.io/anantharajuc/queryapigate:0.55.0
               command: ["queryapigate", "export", "example_rentals_since", "--out", "/exports/{name}_{date}.csv"]
               envFrom:
                 - secretRef:
@@ -15830,7 +15852,7 @@ queryapigate/
 ```yaml
 services:
   queryapigate:
-    image: ghcr.io/anantharajuc/queryapigate:0.53.0   # pin a version - upgrades should be deliberate
+    image: ghcr.io/anantharajuc/queryapigate:0.55.0   # pin a version - upgrades should be deliberate
     restart: unless-stopped
     env_file: .env
     environment:
@@ -16134,11 +16156,11 @@ From the changelog's [versioning policy](../CHANGELOG.md#versioning-and-compatib
 3. **Pin the target version** - never upgrade by accident:
 
    ```bash
-   pip install "queryapigate[server,postgres]==0.53.0"      # not just "queryapigate"
+   pip install "queryapigate[server,postgres]==0.55.0"      # not just "queryapigate"
    ```
 
    ```yaml
-   image: ghcr.io/anantharajuc/queryapigate:0.53.0           # not :latest
+   image: ghcr.io/anantharajuc/queryapigate:0.55.0           # not :latest
    ```
 
 ## During: just start it
@@ -17576,9 +17598,9 @@ A rule names a **source column** - `table.column`, or `schema.table.column`, wit
 | `keep` | *(unchanged)* | to say a column is fine as it is - see views, below |
 
 The strictest rule that applies wins (`drop` > `null` > `mask` > `hash`). In the Console: **API keys → New API key →
-Column masking**; keys and roles with rules carry a **masked** tag, in their tables and on the Access map.
+Masking**; keys and roles with rules carry a **masked** tag, in their tables and on the Access map.
 
-[![The Column masking section of the New API key form: a rule masking customer.email, with an Add a masking rule button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)
+[![The Masking section of the New API key screen: a rule masking customer.email, with an Add a masking rule button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)
 
 *A masking rule on a new key: `customer.email`, masked.*
 
@@ -18792,10 +18814,11 @@ curl -X POST http://127.0.0.1:5091/api/v1/api-keys -H "X-API-Key: $TOKEN" -H 'Co
 ```
 
 `effective_limits` is what each comes to against the server's own limits - a key's limit only ever narrows them. In
-the Console: **API keys → New** (or Edit) → **Queries at once**, **Time limit**, **Rows per call**, and **Quota**.
-A role takes the same fields; for signed-in users each gets the role's quota as their own.
+the Console: **Queries at once**, **Time limit**, **Rows per call** and **Quota**, in the **Limits** section of **API
+keys → New API key**, or in a key's Edit. A role takes the same fields; for signed-in users each gets the role's
+quota as their own.
 
-[![The limits in the New API key form: Queries at once 2, Time limit 30 seconds, Rows per call 5000, Quota calls 10000 per month, with Quota rows left blank](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)
+[![The Limits section of the New API key screen: Queries at once 2, Time limit 30 seconds, Rows per call 5000, Quota calls 10000 per month, with Quota rows left blank](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)
 
 *A key's limits: two queries at once, 30 seconds each, 5,000 rows a call, 10,000 calls a month.*
 
@@ -20947,7 +20970,7 @@ dataplane:
 
 ```bash
 helm upgrade --install qag oci://ghcr.io/anantharajuc/charts/queryapigate -f values.yaml
-kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.53.0: listening on 0.0.0.0:5000, ...
+kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.55.0: listening on 0.0.0.0:5000, ...
 ```
 
 Behind the chart's ingress it serves as above: the chart sets `QUERYAPIGATE_TRUST_PROXY=1`, and the data plane reads
@@ -20961,7 +20984,7 @@ plane on port 5000. Both need the same secret, settings and store.
 
 ```bash
 export QUERYAPIGATE_DATAPLANE_SECRET="$(openssl rand -hex 32)"   # at least 16 characters; the same for both
-IMAGE=ghcr.io/anantharajuc/queryapigate:0.53.0
+IMAGE=ghcr.io/anantharajuc/queryapigate:0.55.0
 docker run -d --name qag -p 5000:5000 -v qag-data:/data --env-file qag.env \
     -e QUERYAPIGATE_DATAPLANE_SECRET -e QUERYAPIGATE_BIND=127.0.0.1:5001 "$IMAGE"
 docker run -d --name qag-dataplane --network container:qag -v qag-data:/data --env-file qag.env \
