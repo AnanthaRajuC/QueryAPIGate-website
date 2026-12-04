@@ -768,6 +768,14 @@
   "url": "Guide.dc.html?g=68-generate-a-typed-client"
  },
  {
+  "key": "g=69-move-a-spring-data-repository",
+  "title": "Guide 69: Move a Spring Data repository onto saved queries",
+  "kind": "how-to",
+  "cat": "Queries",
+  "md": "how-to/69-move-a-spring-data-repository.md",
+  "url": "Guide.dc.html?g=69-move-a-spring-data-repository"
+ },
+ {
   "key": "p=pushed-when-the-data-changes",
   "title": "Pushed when the data changes",
   "kind": "blog",

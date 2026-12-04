@@ -610,6 +610,15 @@ export const guides = [
   "time": "10 min",
   "timeMin": 10,
   "outcome": "TypeScript types for a saved query's rows, generated from your own server, so a column renamed in the query fails to compile in the application that reads it - not in production."
+ },
+ {
+  "num": "69",
+  "slug": "69-move-a-spring-data-repository",
+  "title": "Move a Spring Data repository onto saved queries",
+  "cat": "Queries",
+  "time": "20 min",
+  "timeMin": 20,
+  "outcome": "A JPA entity's table served as REST endpoints - its findAll, findById and findBy... methods as saved queries, generated from the table rather than written by hand, then checked for plans that would read the table whole."
  }
 ];
 
