@@ -263,6 +263,7 @@ stops it with a message naming the setting, rather than running with the default
 | `QUERYAPIGATE_AUDIT_KEY` | *(unset)* | HMAC key (32+ characters) the audit log's hash chain is signed with, so an edit made with only the store can't be re-signed. Several, comma-separated, while rotating it. Unset: plain SHA-256. |
 | `QUERYAPIGATE_HSTS_MAX_AGE` | *(unset)* | Seconds browsers should use only HTTPS for this host (`Strict-Transport-Security`), sent only on requests that arrived over HTTPS. Unset: not sent - set it once every client reaches the server over HTTPS. |
 | `QUERYAPIGATE_THREADS` | `8` | Requests one server process serves at once: the Docker image's gunicorn threads (`queryapigate/gunicorn_conf.py`). 1 to 256. The pool size and the `/events` stream cap default from it. See [Tune a deployment for throughput](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/63-tune-a-deployment-for-throughput.md). |
+| `QUERYAPIGATE_QUERY_SHARE` | `0.5` | How much of one server process's request threads a slow saved query may hold at once (above 0, up to 1; at least one thread). A query is slow while one of its runs has taken a second or more, and for a minute after: over its share, its further calls are refused at once with `503 query_share` (`Retry-After: 1`), so the other queries keep the rest of the threads. A fast query is never refused. `1` turns it off. The data plane reads it too, for its pool (below). |
 | `QUERYAPIGATE_ACCESS_LOG` | on | The Docker image's gunicorn access log, one line per request on stdout. `off` writes none - for a deployment whose proxy or load balancer logs requests already. `QUERYAPIGATE_LOG_REQUESTS` is QueryAPIGate's own request log, separate from it. |
 | `QUERYAPIGATE_BIND` | `0.0.0.0:5000` in the image | Where the Docker image's gunicorn listens (`queryapigate/gunicorn_conf.py`). Behind the Rust data plane, which then takes port 5000 in a second container sharing the network, `127.0.0.1:5001` ([guide 64](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/64-try-the-rust-data-plane.md)). Unset outside the image: gunicorn's own default, or its `--bind`. |
 | `QUERYAPIGATE_POOL_SIZE` | one per thread | Idle connections kept per distinct connection setting - by default `QUERYAPIGATE_THREADS` (8). `0` turns pooling off. |
@@ -276,6 +277,7 @@ stops it with a message naming the setting, rather than running with the default
 | `QUERYAPIGATE_JSON_LOGS` | off | Emit one JSON object per log line, tagged with the request ID, instead of plain text. |
 | `QUERYAPIGATE_LOG_REQUESTS` | on | A log line for every request, and one for each query it runs (`Executing on ...`). `off` leaves those INFO lines out - errors, warnings, slow queries and agent writes are still logged - for a server whose proxy already logs requests: the lines cost a share of the CPU, and every thread queues on the one handler that writes them. See [Performance, v3](PERFORMANCE_V3.md#the-cpu). |
 | `QUERYAPIGATE_SLOW_QUERY_THRESHOLD` | `1` | Seconds a query may take before it is logged as a warning. `0` disables it. |
+| `QUERYAPIGATE_PLAN_CHECK_ON_PUBLISH` | on | Experimental: a SQL query's plan is checked (`EXPLAIN`, never run) when a version is published through the API or a collection import, and the answer carries what it found - see [Query plan checks](API.md#query-plan-checks). A warning only. `off` for databases that shouldn't see an `EXPLAIN` nobody asked for. |
 | `QUERYAPIGATE_HISTORY_LIMIT` | `50` | Runs kept per saved-query version (and shown in lists). |
 | `QUERYAPIGATE_HISTORY_RETENTION_DAYS` | unset | Keep every run for this many days instead of a per-version count - browse it with `GET /api/v1/history`. Best with `QUERYAPIGATE_DATABASE_URL`. |
 | `QUERYAPIGATE_HISTORY_SAMPLE_RATE` | `1` | The **fraction** of successful runs recorded (`0.1`: one in ten); failed runs always are. |
@@ -379,6 +381,7 @@ nothing that isn't listed here.
 | `QUERYAPIGATE_DATAPLANE_UPSTREAM` | `http://127.0.0.1:5001` | The Python server it forwards to. |
 | `QUERYAPIGATE_DATAPLANE_THREADS` | the machine's cores | Its worker threads (1-256). |
 | `QUERYAPIGATE_DATAPLANE_POOL_SIZE` | `16` | Database connections it keeps open, per connection. |
+| `QUERYAPIGATE_QUERY_SHARE` | `0.5` | The data plane's share of the pool: how much of a connection's pool one saved query may hold at once in the data plane - at least one connection. Over it, a call waits up to 10 seconds for one of its own query's connections, then Python takes the call. The same setting gives each query a share of Python's threads (above). |
 | `QUERYAPIGATE_DATAPLANE_SERVED_HEADER` | off | `on`: a call the data plane answers itself carries `X-QAG-Served-By: dataplane`, to tell which path answered. Off, its answers are Python's to the byte. |
 | `QUERYAPIGATE_DATAPLANE_RUN_STORE_URL` | `QUERYAPIGATE_RUN_STORE_URL` | The run store the data plane writes its runs to - an insert-only ClickHouse user, ideally. |
 
@@ -2959,7 +2962,18 @@ and so does a configuration file - neither lifts a limit by leaving it out. What
 database: REST, a stream, an MCP tool, a live query's re-run. A **cached answer doesn't**, so `cache_ttl` and a rate
 limit work together - the limit caps how often the database is asked. Neither do ad-hoc SQL on the same tables, nor a
 scheduled export, which isn't a call. With `QUERYAPIGATE_REDIS_URL` they're counted in Redis, one budget across
-instances. A query with limits of its own is always served by Python, never the data plane, so every run is counted.
+instances. Without Redis, a query with limits of its own is served by Python, never the data plane, so every run is
+counted in one place; with it, the data plane counts them in the same buckets.
+
+**Every saved query also has a share of a server process's request threads** (`QUERYAPIGATE_QUERY_SHARE`, default
+`0.5`), with nothing to set on the query. While a query is slow - one of its runs has taken a second or more, now or in
+the last minute - it may hold at most that share of the threads at once. Its further calls are refused at once with
+`503 query_share` and `Retry-After: 1`, so the other queries keep the rest of the threads: waiting would hold a thread
+too. A fast query is never refused, however many threads it holds. It is per process, needs no Redis, and counts what
+`max_concurrent` counts: runs that reach the database. `/metrics` counts the refusals per query
+(`queryapigate_query_share_refused_total`), the server logs the first one per query, and 10 in an hour raise the
+`query_share` alert. The data plane gives each query
+the same share of its pool, and waits instead, which costs it nothing.
 Refusals feed the `query_limited` alert. In the Console: the query's **Limits** tab.
 
 ### Usage quotas
@@ -3781,6 +3795,7 @@ already reported or dismissed. `target` names what to fix: a `key`, `query`, `co
 | `key_rate_limited` | warning | A key's own `rate_limit` refused it 10 times or more in the last hour |
 | `client_rate_limited` | warning | `QUERYAPIGATE_RATE_LIMIT` refused one client address 10 times or more in the last hour |
 | `query_limited` | warning | A saved query's own `rate_limit` or `max_concurrent` refused 10 calls or more in the last hour |
+| `query_share` | warning | A slow saved query was refused 10 calls or more in the last hour for holding its share of a server process's threads (`QUERYAPIGATE_QUERY_SHARE`, `503 query_share`) |
 | `history_failed`, `history_dropped` | warning | Runs could not be recorded, or were dropped because the store could not keep up |
 | `instances_not_shared` | warning | Several processes share this store, and some of them without Redis - their rate limits and cache are per process |
 | `instances_versions_differ` | warning | Processes sharing this store run different versions - expected only during a rolling upgrade |
@@ -4291,9 +4306,16 @@ curl -X POST -H "X-API-Key: $KEY" "http://localhost:8000/api/v1/queries/orders_b
   values used are in `values`. Give a parameter an `example` close to what callers send for the plan they get.
 - **Nothing is run.** `EXPLAIN` plans the statement and returns; it doesn't read the rows. It runs read-only, within
   the server's query timeout and at most 10 seconds.
-- **A finding is a warning.** A check never stops a query being saved, published or called, and nothing runs it
-  unasked: it's the Console's **Check plan** on a version's SQL tab, this route, or `queryapigate check-plans` for
-  every published query at once (`--json` for a script, `--fail-on-findings` to make it a CI gate).
+- **A finding is a warning.** A check never stops a query being saved, published or called. It's the Console's
+  **Check plan** on a version's SQL tab, this route, or `queryapigate check-plans` for every published query at once
+  (`--json` for a script, `--fail-on-findings` to make it a CI gate).
+- **Publishing checks it too.** The answer that publishes a version - `POST /api/v1/queries` or `.../versions` with
+  `"publish": true`, or `POST .../publish` - carries its check as `plan_check`, the same object, and the server logs a
+  warning when it has findings. A collection import (`POST /api/v1/collections/import`, and `queryapigate collection
+  import`) checks what it published, for 30 seconds at most: `plan_checks`, and `plan_checks_complete` false when time
+  ran out. Nothing is stored, and only a statement that reads on PostgreSQL or MySQL is checked; a draft isn't, and
+  neither is configuration as code, which a server applies at start. `QUERYAPIGATE_PLAN_CHECK_ON_PUBLISH=off` turns
+  it off.
 - **Big** is `rows` (default 10000, `?rows=` to change it): a table the planner thinks has at least that many rows.
   The planner's numbers are estimates from the table's statistics; a table never analyzed counts as big on PostgreSQL.
 
@@ -4558,6 +4580,7 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `not_described` | - | Never answered: why a version couldn't be described, kept in its `result_columns.error` |
 | `result_shape_changed` | 500 | An export's value doesn't fit its column's described type: the query's result has changed shape - describe it again |
 | `query_busy` | 429 | The saved query already has its own `max_concurrent` runs in progress, across every caller; retry when one finishes (`Retry-After: 1`) |
+| `query_share` | 503 | The saved query is slow right now and already holds its share of this server process's request threads (`QUERYAPIGATE_QUERY_SHARE`); retry when one of its runs finishes (`Retry-After: 1`) |
 | `query_failed` | 500 | The database rejected the query (`detail` has why, where shown) |
 | `driver_missing` | 500 | The database driver isn't installed on the server, or is too old (DuckDB before 1.2) |
 | `connection_misconfigured` | 400, 500 | The connection's settings are incomplete (no database file, a missing environment variable, JDBC fields) |
@@ -8985,7 +9008,9 @@ hold against, the ways tracing could be led astray: DuckDB's `COLUMNS('regex')` 
 alias that renames columns (`customer AS c(a, e)`), `SELECT *` over a `NATURAL`/`USING` join (fewer columns than
 parsed, which would shift every mask), whole-row references (`row_to_json(c)`), and a `VALUES` row holding a
 subquery. The database's error text, which can quote a value, is never returned to a caller with rules. The cache is
-keyed per set of rules, and run history records what was masked.
+keyed per set of rules - and per set of `allowed_tables`, since it is looked up before the table guard runs (before the
+graduation review of 2026-12-04 a key limited to other tables was served an answer another key's run had cached) -
+and run history records what was masked.
 
 What remains:
 - **Inference.** A caller that writes SQL can filter and group on a masked column (`WHERE email LIKE 'a%'`, `GROUP BY
@@ -9164,10 +9189,30 @@ only when started: nothing changes for a deployment that doesn't. It isn't in th
 
 - **It makes no security decision of its own.** The SQL guard, the table allow-list, masking and every refusal stay
   in Python. A plan is Python's verdict for one key, one saved query version and one connection, made only on a call
-  that succeeded, and only for a scoped API key in the `default` workspace with no rate limit, quota, concurrency,
-  time or row limit of its own. Administrators, signed-in users (JWT, SSO, MCP OAuth), other workspaces, writes,
-  streams, other formats and every dialect but PostgreSQL and MySQL are always forwarded. With a server-wide rate
-  limit or OpenTelemetry tracing configured, it forwards every call.
+  that succeeded, and only for a scoped API key in the `default` workspace with no quota or concurrency limit of its
+  own. Administrators, signed-in users (JWT, SSO, MCP OAuth), other workspaces, writes, streams, other formats and
+  every dialect but PostgreSQL and MySQL are always forwarded. With OpenTelemetry tracing configured, it forwards
+  every call.
+- **Limits are applied as Python applies them, and counted where Python counts them.** A key's time and row limits
+  are the smaller of the request's, the server's and the key's, set on each statement (`SET LOCAL` on PostgreSQL, a
+  hint on MySQL), never on the session a pooled connection keeps. Rate limits - the key's, a query's own, the
+  server-wide one - are counted only with Redis, in Python's buckets, by Python's own Lua scripts (checked byte for
+  byte), so a caller has one budget across both processes; without Redis those calls are Python's. A call it counted
+  and then forwards says so (`X-QAG-Rate-Counted`, trusted beside the secret alone), so it is never counted twice.
+  When Redis fails it forwards uncounted, and Python counts. Server-wide settings (`QUERYAPIGATE_RATE_LIMIT`,
+  `QUERYAPIGATE_QUERY_TIMEOUT`, `QUERYAPIGATE_MAX_PAGE_SIZE`, `QUERYAPIGATE_TRUST_PROXY`) are read by each process from
+  its own environment: give both the same settings, as the chart and the scale-out files do. A value Python's
+  `float()` or `int()` reads and Rust's parser doesn't the same way (`1_0`, other scripts' digits, infinity) makes it
+  forward every call, so its limit is never the weaker default (graduation review, 2026-12-04).
+- **It answers from Python's response cache (ADR 0036).** A cached query's call is looked up, with Redis, in the
+  same entries under the same key, after the same checks Python makes first: the key, its address, its rate limits.
+  The key holds everything about the caller that changes the answer - masking rules and `allowed_tables` - so callers
+  share an entry only where they would get the same rows. Whoever can write the cache's keys in Redis can plant an
+  answer: its body, served to the query's callers, but not its headers - both processes store and replay only the
+  answer's own paging headers, and the data plane takes an entry it can't read as Python wrote it (an ETag that isn't
+  a hash, a type other than JSON) as a miss, never a reason to stop using Redis. A keyset page's `Link` is each
+  call's own, built from its own URL. Each caller can make new entries by sending parameter values no one sent
+  before, each a run of the query, bounded by its rate limits.
 - **Behind trusted proxies, it finds the client as Python does.** With `QUERYAPIGATE_TRUST_PROXY` set, the address a
   key's `allowed_ips` is checked against comes from `X-Forwarded-For`, as `ProxyFix` takes it, so this is an access
   decision made in two places. The data plane serves only a call whose forwarding headers read one way: one line each,
@@ -9197,7 +9242,19 @@ only when started: nothing changes for a deployment that doesn't. It isn't in th
   data plane can't see - so a connection either side's would touch is forwarded. Settings it can't follow exactly
   (`allow`, `sslrootcert=system`, MySQL's `ssl_verify_cert`) are forwarded too. Tested end to end against both
   drivers: a wrong CA, a wrong name, `prefer`'s fallback, client certificates (`dataplane/tests/test_tls.py`). Unlike
-  libpq it doesn't refuse a client key file others can read; Python, which must have connected first, does.
+  libpq it doesn't refuse a client key file others can read; Python, which must have connected first, does. Found in
+  the graduation review (2026-12-04) and closed:
+  - **A file the connection names that the data plane can't see** - a CA, a CRL, a client certificate mounted in
+    Python's container alone, as the chart's `extraVolumeMounts` are - made it connect without it: unverified, where
+    Python verified. Such a connection is now Python's.
+  - **`sslmode=require` with no root certificate** is Python's: libpq binds its SCRAM login to the TLS channel
+    (`channel_binding=prefer`), so someone between it and the database can't relay the login, and sqlx never does.
+    Nothing else stops them where nothing verifies the server's certificate. `verify-full` with an `sslrootcert` is
+    served, and better anyway. With `verify-ca` someone holding a certificate from the same CA could still relay the
+    data plane's login; `PGCHANNELBINDING` set for Python makes every connection Python's.
+  - **A CA or CRL that changes** is read again, as libpq reads them for every connection: each file's modified time
+    and size are part of the connection, so a changed one opens a new pool. A CRL past its `nextUpdate` is refused,
+    as OpenSSL refuses it.
 - **Behind it, gunicorn trusts no client's forwarding headers.** Every request reaches gunicorn over loopback, and
   gunicorn trusts loopback by default to set the scheme (`X-Forwarded-Proto`, `-Ssl`, `-Protocol`) and `SCRIPT_NAME`
   from headers. A client's own were passed on, so it could make Python send HSTS over plain HTTP, turn a call into a
@@ -9217,10 +9274,14 @@ only when started: nothing changes for a deployment that doesn't. It isn't in th
   with the schema its trace was made from. Plans live in the data plane's memory only.
 - **One shared secret ties the two processes together.** `QUERYAPIGATE_DATAPLANE_SECRET`, at least 16 characters,
   goes in `X-QAG-Dataplane` on every request the data plane forwards; Python compares it in constant time. The data
-  plane removes `X-QAG-Dataplane`, `X-QAG-Peer`, `X-QAG-Plan` and `X-QAG-Own` from anything a client sends - spelt
-  with `_` for `-` too, which some WSGI servers read as the same header - and Python's outermost WSGI layer removes
-  them again before anything else reads or logs a request. Without the secret, Python gives no plan and ignores
-  `X-QAG-Peer`.
+  plane removes `X-QAG-Dataplane`, `X-QAG-Dataplane-Version`, `X-QAG-Peer`, `X-QAG-Plan`, `X-QAG-Plan-Wanted`,
+  `X-QAG-Own` and `X-QAG-Rate-Counted` from anything a client sends - spelt with `_` for `-` too, which some WSGI
+  servers read as the same header - and Python's outermost WSGI layer removes them again before anything else reads or
+  logs a request. Without the secret, Python gives no plan and ignores `X-QAG-Peer`. **A secret that doesn't match**
+  - the two given different ones, or Python none - fails closed: the data plane's calls come over loopback, so Python
+  takes their caller as one it can't place, never a local one, and logs the mismatch once. Before the graduation
+  review (2026-12-04) every client such a data plane relayed passed for a local one: open access refused them nothing,
+  and `allowed_ips` judged `127.0.0.1`.
 - **Its own endpoints are its own.** Every call the data plane relays carries the secret, so the secret alone says
   only that a call came through it. Its own calls - `/internal/dataplane/runs` and `/internal/dataplane/lease` - carry
   `X-QAG-Own` beside it, which no relayed call can; Python answers 404 there to anything else. Before 0.52 the secret
@@ -9244,6 +9305,10 @@ only when started: nothing changes for a deployment that doesn't. It isn't in th
 - **Resource use before the key is checked is bounded.** The data plane reads a request's body itself only when it
   has a Content-Length of at most 64 KiB; anything larger, or chunked, streams through to Python unread. A connection
   whose database can't be reached is left to Python for 30 seconds, rather than each call waiting on a connect.
+- **A query's share of the pool (ADR 0036)** is about capacity, not access: a slow query waits for one of its own
+  connections in the data plane, and is refused (`503 query_share`) past its share of Python's threads. A stream is
+  slow only up to its first row: a caller reading one slowly can't make the query slow for every other caller, and
+  have them refused (graduation review, 2026-12-04).
 - **What the process holds:** the store's credentials (`QUERYAPIGATE_DATABASE_URL`, or the SQLite file) for reading,
   each connection's credentials as the store keeps them, and the shared secret. A compromise of the data plane is a
   compromise of what those reach, as for the Python process. Run it as the same user, with the same secrets, and never
@@ -9261,6 +9326,36 @@ more calls over three seeds, every one the same. CI audits the crates against Ru
 vulnerability, and the image's binary is built with `cargo auditable`, so the image's SBOM and scanners see its crates.
 Its cryptography (ring, RustCrypto) isn't a FIPS-validated module: a deployment that needs FIPS 140 leaves the data
 plane off.
+
+*Reviewed for graduating it* on 2026-12-04, the shipped form as it was then: everything changed since shipping it -
+rate limits, a key's and a query's own limits, keyset pages, compression, TLS to the database, `${VAR}` references,
+its own endpoints, cached answers and query shares (14 changes, about 4,500 lines) - in three parts, each read
+end to end against Python's own path, with what could be run, run. Fixed:
+
+| Found | Severity | Since |
+|---|---|---|
+| A key limited to some tables was served another key's cached answer from a table it is refused (Python; the data plane's entries fed it) | medium | before the data plane |
+| A data plane with another secret, or a Python with none, made every client it relayed a local one | medium | 0.44 |
+| A CA, CRL or client certificate the connection names, unseen by the data plane, was left out - unverified where Python verified | medium | 0.56 |
+| `sslmode=require` without a root certificate: no SCRAM channel binding, which Python's libpq has | low-medium | 0.56 |
+| A time limit or page cap written as only Python reads it (`1_0`) gave the data plane its weaker default | low | 0.44 |
+| A caller streaming a query slowly made it slow for everyone, and their calls refused | low | 0.57 |
+| A cached keyset page's `Link` was its first caller's URL, with that caller's arguments | low | 0.54 |
+| An entry planted in Redis could add headers to an answer (both processes), or stop a data plane's task with an ETag no header can carry | low | the Redis cache; 0.57 |
+| A CA or CRL replaced, or a CRL past its `nextUpdate`, went unnoticed until a restart | low | 0.56 |
+| The server-wide limit would go uncounted if the data plane's Redis client couldn't be made (not reachable with the pinned redis crate) | low | 0.48 |
+
+Found sound: a plan's digests checked on every call; the order of checks before a cached answer; the cache key's text
+as Python's `json.dumps` writes it; generations and clears seen at once; header stripping in every spelling; the
+client's address behind trusted proxies; `${VAR}` references under Python's rules; its own endpoints; statement time
+limits that never outlive their statement; unsigned cursors, which only move within what the caller may read; no
+realistic compression oracle (no credential a browser sends on its own reaches it); the `regex` crate's linear time
+on any pattern, and no pattern found, over about 133,000 random ones, that it accepts where Python refuses; the image
+(a non-root user) and the chart (Python on loopback, the secret from a Secret, a read-only root filesystem, no
+capabilities). Left as they are, written down here: a slot whose Redis answer came too late is held until its lease
+ends, as in Python; while Python counts in memory after a Redis error, a caller it serves gets that process's fresh
+budget beside Redis's; the differential test doesn't yet cover rate-limited keys, query limits or keyset pages, which
+their own tests do.
 
 ### The ClickHouse run store (ADR 0029)
 
@@ -10042,11 +10137,14 @@ documented way to Level 3; it isn't done yet.
 - Set `QUERYAPIGATE_RATE_LIMIT` on anything reachable beyond a trusted network; it also throttles API key guessing.
 - Behind a reverse proxy, set `QUERYAPIGATE_TRUST_PROXY` to the number of proxies so limits apply per real client - and
   leave it at `0` when clients connect directly, otherwise they can forge `X-Forwarded-For` to evade the limit.
-- With the Rust data plane and Redis, give the data plane its own Redis user that may only count limits:
-  `+evalsha +script|load +time +hmget +hset +expire +zremrangebyscore +zcard +zadd +zrem` on `~qag:ratelimit:*` and
-  `~qag:running:*`
+- With the Rust data plane and Redis, give the data plane its own Redis user that may only count limits and keep cached
+  answers: `+evalsha +script|load +time +hmget +hset +expire +zremrangebyscore +zcard +zadd +zrem +hgetall +multi
+  +exec` on `~qag:ratelimit:*`, `~qag:running:*`, `~qag:cache:*` and `~qag:cache-generations`
   ([guide 64](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/64-try-the-rust-data-plane.md)). Anyone
-  who can write those keys can reset a caller's budget or a query's concurrency slots.
+  who can write those keys can reset a caller's budget or a query's concurrency slots, or plant a cached answer that
+  callers of that query are then served - its body, not its headers: both processes replay only an answer's own
+  paging headers. A Redis that evicts keys under memory pressure can evict rate-limit buckets along with cached
+  answers, which gives callers a fresh budget: give it room for both, or keep the response cache in another Redis.
 - Only enable `QUERYAPIGATE_CORS_ORIGINS` for sites you control, and never `*` without an API key.
 - Keep the query time limit (`QUERYAPIGATE_QUERY_TIMEOUT`, 30 seconds by default) and `QUERYAPIGATE_MAX_PAGE_SIZE` so one
   expensive request cannot monopolise the service; setting the timeout to `0` removes that protection.
@@ -21118,7 +21216,7 @@ when all of these hold, and forwards it to Python, unchanged, when any doesn't:
   only with Redis (below). Its own `query_timeout` and `max_rows` are applied as Python applies them. Administrators,
   signed-in users, MCP and other workspaces always go to Python;
 - on a **PostgreSQL or MySQL** connection, for a read-only saved query with bound parameters (no `{name}` text
-  placeholders, no `embed` parameters, no response cache, and its own `max_concurrent` or `rate_limit` only with Redis,
+  placeholders, no `embed` parameters, and its own `max_concurrent`, `rate_limit` or `cache_ttl` only with Redis,
   below). The connection's password may be
   stored encrypted, which needs the same `QUERYAPIGATE_ENCRYPTION_KEY` as Python's, or as a `${VAR}` reference, read
   from the data plane's own environment under its own `QUERYAPIGATE_SECRET_ENV_VARS`, as Python reads it. A connection
@@ -21172,18 +21270,27 @@ their own `rate_limit` or `max_concurrent`. It counts them in Python's own bucke
 Python's scripts, so a key or a query has one budget whichever process takes its call, across every pod. Its 429s are
 Python's, header for header (`query_rate_limited` and `query_busy` for a query's own), and they count in `/metrics` and
 the rate-limit alerts as Python's do. A query's `max_concurrent` also caps how many of the data plane's connections it
-can hold at once: a slow query capped at 2 leaves the rest of the pool to the others.
+can hold at once: a slow query capped at 2 leaves the rest of the pool to the others. Without Redis or a cap, each
+query may hold half of a connection's pool at most (`QUERYAPIGATE_QUERY_SHARE`, below), so a slow one's
+calls wait for each other, not every other query's.
+
+It serves saved queries with a `cache_ttl` from Python's own response cache in Redis
+([ADR 0036](../documentation/adr/0036-dataplane-response-cache-and-pool-shares.md)): the same entries, under the same keys,
+so an answer either process stored serves both, and a hit, a miss and a `304` are Python's, header for header. A hit
+costs one Redis round trip and no database call; a miss, one more round trip to store it. Hits and misses count in
+`/metrics` as Python's do, and live queries' changes make an entry a miss here too.
 
 - **Without Redis, limited calls stay Python's.** Each process would otherwise count its own budget.
 - **If Redis fails,** the data plane forwards limited calls to Python for 5 seconds at a time. Python counts them
   in Redis, or in its own memory with its *Rate limits are counted per instance* alert. A limit is never lifted.
 - **It reads `redis://`, `rediss://` and `unix://` URLs without a query string or fragment.** For any other, limited
   calls stay Python's. It verifies a `rediss://` server's certificate and host name against the system's CAs.
-- **Its Redis user can be one that only counts limits:** the scripts, and the commands they run, on
-  `qag:ratelimit:*` and `qag:running:*`. For example:
-  `ACL SETUSER dataplane on >secret ~qag:ratelimit:* ~qag:running:* +evalsha +script|load +time +hmget +hset +expire
-  +zremrangebyscore +zcard +zadd +zrem`, and `+select` if the URL names a database other than 0. Python's user needs
-  more: it also keeps the response cache and quotas there.
+- **Its Redis user can be one that only counts limits and keeps cached answers:** the scripts, and the commands they
+  run, on `qag:ratelimit:*` and `qag:running:*`, and the cache's on `qag:cache:*` and `qag:cache-generations`. For
+  example: `ACL SETUSER dataplane on >secret ~qag:ratelimit:* ~qag:running:* ~qag:cache:* ~qag:cache-generations
+  +evalsha +script|load +time +hmget +hset +expire +zremrangebyscore +zcard +zadd +zrem +hgetall +multi +exec`, and
+  `+select` if the URL names a database other than 0. Without the cache's keys and commands, a cached query's calls
+  go to Python. Python's user needs more: it also keeps quotas there, and lists and clears the cache.
 - **Each limit counted is one Redis round trip a call:** about 50 µs on loopback, measured, plus the network's own
   round trip to Redis. A limited key still served 4.4 times Python's calls a second per core
   ([measured](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/benchmarks/results/dataplane-rate-limits-2026-11-01/README.md)).
@@ -21265,7 +21372,8 @@ If a call you expect to be served keeps going to Python, the logs say why, once 
   as Python does. The same, at
   the first call, for a connection added later, and for one it can't open (a wrong password, a host it can't reach).
 - **Python's**, at the first call it keeps: `Saved query 'orders' (version 3) is served by Python, not the data plane:
-  it has a cache_ttl`, or its caller, a text placeholder, `record_parameters`, and so on.
+  it has a cache_ttl, and no Redis holds the response cache`, or its caller, a text placeholder, `record_parameters`,
+  and so on.
 
 `/metrics` counts both sides: `queryapigate_dataplane_served_total{connection}` the calls the data plane answered,
 `queryapigate_dataplane_kept_total{query,reason}` the ones it asked Python for a plan for and didn't get. To see
@@ -21282,6 +21390,7 @@ why once: in the image, both come from one build.
 | `QUERYAPIGATE_DATAPLANE_UPSTREAM` | `http://127.0.0.1:5001` | The Python server |
 | `QUERYAPIGATE_DATAPLANE_THREADS` | the CPUs it may use | Tokio worker threads; a container's CPU limit counts |
 | `QUERYAPIGATE_DATAPLANE_POOL_SIZE` | 16 | Connections per database it serves from, on top of Python's pool |
+| `QUERYAPIGATE_QUERY_SHARE` | 0.5 | How much of that pool one saved query may hold at once: its further calls wait for one of its own connections, so a slow query can't starve the rest. `1` turns it off |
 | `QUERYAPIGATE_DATAPLANE_SERVED_HEADER` | off | `on`: a call it answers itself carries `X-QAG-Served-By: dataplane`. Off, its answers are Python's to the byte |
 | `QUERYAPIGATE_BIND` | `0.0.0.0:5000` in the image | Where the image's gunicorn listens: `127.0.0.1:5001` behind the data plane |
 
