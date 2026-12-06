@@ -3,11 +3,11 @@
   "d=API": {
    "file": "pdf/docs/API.pdf",
    "source": "documentation/API.md",
-   "sha256": "dc8185ef3bc33176438a7821a2ddb8ac5739e4d60f6c250fc845ca4da0b8a7d3",
+   "sha256": "3fb12ad3d37cc544afbd51caaaedddbf5e834c26a9382f5b0376305b9f612d68",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
-   "pages": 69,
-   "bytes": 4324511
+   "built": "2026-12-06",
+   "pages": 91,
+   "bytes": 5619543
   },
   "d=ARCHITECTURE": {
    "file": "pdf/docs/ARCHITECTURE.pdf",
@@ -21,11 +21,11 @@
   "d=CLI": {
    "file": "pdf/docs/CLI.pdf",
    "source": "documentation/CLI.md",
-   "sha256": "e732192674db6a4fbd4ebdcca9b3d79aa87708055b9d35e62f893817bc2ca6b8",
+   "sha256": "a9641e201734ddf1b6b77c9967dfdc64463e0bf8bd1a72adad0a1ec5aa3dcda8",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
-   "pages": 8,
-   "bytes": 608320
+   "built": "2026-12-06",
+   "pages": 11,
+   "bytes": 707344
   },
   "d=CODE_OF_CONDUCT": {
    "file": "pdf/docs/CODE_OF_CONDUCT.pdf",
@@ -39,11 +39,11 @@
   "d=CONFIGURATION": {
    "file": "pdf/docs/CONFIGURATION.pdf",
    "source": "documentation/CONFIGURATION.md",
-   "sha256": "a904b4f366c8fb78b6a982bd0a40b9d6902e41fd1f5af51d3ca6670c18834ac4",
+   "sha256": "8d119a7711fcb75d0fcaf05f157f1d3cc93ab3402bfa36c714bf9893773d986a",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
-   "pages": 9,
-   "bytes": 796662
+   "built": "2026-12-06",
+   "pages": 11,
+   "bytes": 896012
   },
   "d=CONTRIBUTING": {
    "file": "pdf/docs/CONTRIBUTING.pdf",
@@ -57,11 +57,11 @@
   "d=DATA_PROTECTION": {
    "file": "pdf/docs/DATA_PROTECTION.pdf",
    "source": "documentation/DATA_PROTECTION.md",
-   "sha256": "8b6270de8b8f9c3137244999472059138f1abaf603becc364ac776f340237b93",
+   "sha256": "f0f2710a53168e2b063e46f1da65f4906b6b842441822b1135ddd503f8647cfe",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
-   "pages": 9,
-   "bytes": 648109
+   "built": "2026-12-06",
+   "pages": 10,
+   "bytes": 675631
   },
   "d=DATABASE_CONNECTION_CONFIGURATION": {
    "file": "pdf/docs/DATABASE_CONNECTION_CONFIGURATION.pdf",
@@ -75,29 +75,29 @@
   "d=DEPLOYMENT": {
    "file": "pdf/docs/DEPLOYMENT.pdf",
    "source": "documentation/DEPLOYMENT.md",
-   "sha256": "6a9d71d482f87e532b77069c06a8e85a1a616b3ba99cda70a5bbaa39d2ecfa9e",
+   "sha256": "9e4e1168816da293cf82e81efc7758f044a03ea2390f8f17b6f849da30c51f16",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 12,
-   "bytes": 813230
+   "bytes": 810389
   },
   "d=EXAMPLES": {
    "file": "pdf/docs/EXAMPLES.pdf",
    "source": "documentation/EXAMPLES.md",
-   "sha256": "50ef28f81c8132e6b6025c090b1b433d5c30df7d3eb3fb239f3ab443729a6153",
+   "sha256": "4829207a0af3865c601b36a9736f2ce01de664ff18c2553869787dac7d6d83af",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
-   "pages": 5,
-   "bytes": 521132
+   "built": "2026-12-06",
+   "pages": 6,
+   "bytes": 546776
   },
   "d=FEATURES": {
    "file": "pdf/docs/FEATURES.pdf",
    "source": "documentation/FEATURES.md",
-   "sha256": "4ba649a6d9ebaf38f1d50664a7d159ad05f46b8859b98f4f8e8608b76166129d",
+   "sha256": "3ae5d32105e6cdf6a6e6f85a9088a1e76391863a741c338c6b2ba5294d4d1230",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 6,
-   "bytes": 382260
+   "bytes": 372224
   },
   "d=INSTALLATION_AND_SETUP": {
    "file": "pdf/docs/INSTALLATION_AND_SETUP.pdf",
@@ -111,11 +111,11 @@
   "d=MCP": {
    "file": "pdf/docs/MCP.pdf",
    "source": "documentation/MCP.md",
-   "sha256": "dcf3de6de93ed25901ce206c478fd1f480e6e53c144d831e20a373f4e1a830a0",
+   "sha256": "8dc16fe3a46cb3f2c5badf5573bf11208be6fb50cc772341f9e67aa0b3b83b1f",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 7,
-   "bytes": 718289
+   "bytes": 711920
   },
   "d=PERFORMANCE": {
    "file": "pdf/docs/PERFORMANCE.pdf",
@@ -183,11 +183,11 @@
   "d=QUERY_METADATA_MANAGEMENT": {
    "file": "pdf/docs/QUERY_METADATA_MANAGEMENT.pdf",
    "source": "documentation/QUERY_METADATA_MANAGEMENT.md",
-   "sha256": "5d763d70042c58e79187ec2ef1f680e75df693dbdfdb4b47799ad7aa828529d9",
+   "sha256": "2e967fd5d8aa38d98f2553caa47139629656c0a4de40d1031f09ba1d4c36a95d",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 3,
-   "bytes": 329324
+   "bytes": 324590
   },
   "d=QUESTIONNAIRE": {
    "file": "pdf/docs/QUESTIONNAIRE.pdf",
@@ -210,20 +210,20 @@
   "d=SCREENSHOTS": {
    "file": "pdf/docs/SCREENSHOTS.pdf",
    "source": "documentation/SCREENSHOTS.md",
-   "sha256": "b3578f6e0727d4c64d7579ea47b229552c4b195c861d52e3d514220090a6a965",
+   "sha256": "74a41d6630b95bffece8fa8fec778f781e20575ee2522ac36e3001f7819f8d99",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
-   "pages": 4,
-   "bytes": 5700945
+   "built": "2026-12-06",
+   "pages": 5,
+   "bytes": 8274703
   },
   "d=SECURITY": {
    "file": "pdf/docs/SECURITY.pdf",
    "source": "SECURITY.md",
-   "sha256": "9dfda5a0545e6b5116b56e8d6bd253ebaf23036a9c585c63da21f586e0ae5d70",
+   "sha256": "9876144fec34ce21530a48a832a7a20113c53bb3dc7ca0714bdf7f51e8c3e2bf",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 3,
-   "bytes": 327680
+   "bytes": 321928
   },
   "d=TECHNOLOGY_STACK": {
    "file": "pdf/docs/TECHNOLOGY_STACK.pdf",
@@ -237,11 +237,11 @@
   "d=THREAT_MODEL": {
    "file": "pdf/docs/THREAT_MODEL.pdf",
    "source": "documentation/THREAT_MODEL.md",
-   "sha256": "6be38a032c07d76520ecd1c1ae56adfb2278a741d8235d253bf4c836be326fda",
+   "sha256": "3a1931a3bfe7eb6d38163f061710f218b77cbad054689cdb3985d840a2d91c29",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
-   "pages": 22,
-   "bytes": 1234682
+   "built": "2026-12-06",
+   "pages": 25,
+   "bytes": 1399308
   },
   "d=WHY": {
    "file": "pdf/docs/WHY.pdf",
@@ -255,20 +255,20 @@
   "g=01-turn-your-first-sql-query-into-a-rest-api": {
    "file": "pdf/guides/01-turn-your-first-sql-query-into-a-rest-api.pdf",
    "source": "how-to/01-turn-your-first-sql-query-into-a-rest-api.md",
-   "sha256": "98f906284670b4d9f0313c77c27e9bbc0f193be541cab5a75742d6e40aa5411d",
+   "sha256": "632cf5a56b0e1d37f48900856ab9f4335a8a0173190f2d3957d8ea3df7c9fc33",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 5,
-   "bytes": 749230
+   "bytes": 737375
   },
   "g=02-connect-a-database": {
    "file": "pdf/guides/02-connect-a-database.pdf",
    "source": "how-to/02-connect-a-database.md",
-   "sha256": "15812af5d63588f05d86926461511c4d3420e8cb13949bcaa95f32ca8aa78ad4",
+   "sha256": "e01fd0301512300e004b4e11b0d3e4a09718c24793ec0b36e5aa8adb517c7402",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 5,
-   "bytes": 663021
+   "bytes": 636839
   },
   "g=03-connect-via-generic-jdbc": {
    "file": "pdf/guides/03-connect-via-generic-jdbc.pdf",
@@ -291,20 +291,20 @@
   "g=05-try-the-built-in-example-apis": {
    "file": "pdf/guides/05-try-the-built-in-example-apis.pdf",
    "source": "how-to/05-try-the-built-in-example-apis.md",
-   "sha256": "543736fbc2095774d7d5e38278a6b773932c423ecb570df20968d5aad1479847",
+   "sha256": "f03d1f6afd21c33ead0ec7a32533c4c91ac4c8a118896fa75322f82c8d866260",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
-   "pages": 5,
-   "bytes": 1179533
+   "built": "2026-12-06",
+   "pages": 6,
+   "bytes": 1232012
   },
   "g=06-use-bound-parameters-safely": {
    "file": "pdf/guides/06-use-bound-parameters-safely.pdf",
    "source": "how-to/06-use-bound-parameters-safely.md",
-   "sha256": "d1e5e91ab14bd511acf946a656b7a61cc6615362230dff29bd7ee06eba11c50c",
+   "sha256": "9348ff0b55f8cc5aa950c20fb7dde5684c3870018191716223aa76d43a2a6d6b",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 4,
-   "bytes": 419472
+   "bytes": 417647
   },
   "g=07-group-queries-into-a-collection": {
    "file": "pdf/guides/07-group-queries-into-a-collection.pdf",
@@ -354,11 +354,11 @@
   "g=12-export-a-postman-collection": {
    "file": "pdf/guides/12-export-a-postman-collection.pdf",
    "source": "how-to/12-export-a-postman-collection.md",
-   "sha256": "90e299fd331995ba8039702a01901d331187635b2d547d71d46ed101f0d32b96",
+   "sha256": "477d27fe91cfd6fb8527f9854336668bf0e77b529de401906e3df4c0c07b28a5",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 3,
-   "bytes": 640870
+   "bytes": 614386
   },
   "g=13-set-up-a-scoped-api-key": {
    "file": "pdf/guides/13-set-up-a-scoped-api-key.pdf",
@@ -417,11 +417,11 @@
   "g=19-give-a-key-an-expiry-date": {
    "file": "pdf/guides/19-give-a-key-an-expiry-date.pdf",
    "source": "how-to/19-give-a-key-an-expiry-date.md",
-   "sha256": "0032d94807e9966d1e51665e3ea911d5b60686cea02a928270e1eacf8a0df0a5",
+   "sha256": "65ff08797fd71a728ff3b42e66331fd5e21f34612c6ea02073a91972800b7d2c",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 4,
-   "bytes": 772625
+   "bytes": 655806
   },
   "g=20-read-the-audit-log": {
    "file": "pdf/guides/20-read-the-audit-log.pdf",
@@ -462,11 +462,11 @@
   "g=24-let-an-agent-call-your-queries-via-mcp": {
    "file": "pdf/guides/24-let-an-agent-call-your-queries-via-mcp.pdf",
    "source": "how-to/24-let-an-agent-call-your-queries-via-mcp.md",
-   "sha256": "2fb406910ad190705562ff27eef81d3bf5aac7561d4e805e02c5fa370bc6e761",
+   "sha256": "06884c11a8175e557d5408cd195864049ae9a97547bc908301c5a98446b09a36",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 4,
-   "bytes": 329214
+   "bytes": 318178
   },
   "g=25-mcp-ad-hoc-tools": {
    "file": "pdf/guides/25-mcp-ad-hoc-tools.pdf",
@@ -489,11 +489,11 @@
   "g=27-check-the-mcp-server-from-the-console": {
    "file": "pdf/guides/27-check-the-mcp-server-from-the-console.pdf",
    "source": "how-to/27-check-the-mcp-server-from-the-console.md",
-   "sha256": "433ce2c02588cd5de78bcc2143a8887d7b010286aa06bfff9cc9aff95c6208f5",
+   "sha256": "ab1b476ad74d5c3f5afb779d82516b4970684c7c007e819f90daff81eeb034fc",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
-   "pages": 3,
-   "bytes": 750221
+   "built": "2026-12-06",
+   "pages": 4,
+   "bytes": 733540
   },
   "g=28-build-a-client-that-watches-queries-run": {
    "file": "pdf/guides/28-build-a-client-that-watches-queries-run.pdf",
@@ -516,29 +516,29 @@
   "g=30-schedule-an-export": {
    "file": "pdf/guides/30-schedule-an-export.pdf",
    "source": "how-to/30-schedule-an-export.md",
-   "sha256": "e65889b717ac529d25a55967f5c19e7107638458af516f7686c0cb31e51933b8",
+   "sha256": "167253f47bbd5aafdc22cfa9e720686000c0983fdc19c259dcf82a590d6ae21a",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 4,
-   "bytes": 379004
+   "bytes": 365631
   },
   "g=31-get-the-cli-command-for-a-query": {
    "file": "pdf/guides/31-get-the-cli-command-for-a-query.pdf",
    "source": "how-to/31-get-the-cli-command-for-a-query.md",
-   "sha256": "e5de5f1b6a8f655c635cc34f32503c246f135998a56d570121b11c036023c13a",
+   "sha256": "055afcfb63a111f74f24f8976a0ec227a3ebecffa2da9f3275f05fcd2685e513",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 3,
-   "bytes": 615427
+   "bytes": 615221
   },
   "g=32-deploy-with-docker": {
    "file": "pdf/guides/32-deploy-with-docker.pdf",
    "source": "how-to/32-deploy-with-docker.md",
-   "sha256": "c301e8b4541ec9e23a0d1957f3074f2abd3907e46306fe4cf54a4e8ace8629bb",
+   "sha256": "76f4c2291e8b4e947ef34675a5e26a73ebfa7f98043b6234742117047b8bd6dc",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 5,
-   "bytes": 392813
+   "bytes": 381829
   },
   "g=33-back-up-and-restore": {
    "file": "pdf/guides/33-back-up-and-restore.pdf",
@@ -552,11 +552,11 @@
   "g=34-upgrade-safely": {
    "file": "pdf/guides/34-upgrade-safely.pdf",
    "source": "how-to/34-upgrade-safely.md",
-   "sha256": "f66b511c3bee78d808717562432dc599cfe358abf5852f9a95bcbd2bbc65d968",
+   "sha256": "0858367253bc9e12374b33f9720942d10892223a27437c01af9d5f527b753601",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
+   "built": "2026-12-06",
    "pages": 3,
-   "bytes": 315605
+   "bytes": 303722
   },
   "g=35-wire-up-prometheus-and-grafana": {
    "file": "pdf/guides/35-wire-up-prometheus-and-grafana.pdf",
@@ -633,11 +633,11 @@
   "g=43-give-your-team-their-own-admin-access": {
    "file": "pdf/guides/43-give-your-team-their-own-admin-access.pdf",
    "source": "how-to/43-give-your-team-their-own-admin-access.md",
-   "sha256": "d96933b637ba4885aee61b0645d6521dd1fd85a05705d7526e24d8a0fd81782e",
+   "sha256": "b15b3603f1115aeb212ab7137821f4993651d014bf535231f21bb328986e46aa",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 5,
-   "bytes": 523371
+   "bytes": 612981
   },
   "g=44-deliver-a-daily-file-to-a-partners-bucket": {
    "file": "pdf/guides/44-deliver-a-daily-file-to-a-partners-bucket.pdf",
@@ -651,11 +651,11 @@
   "g=45-hide-personal-data-from-a-partner-or-an-ai-agent": {
    "file": "pdf/guides/45-hide-personal-data-from-a-partner-or-an-ai-agent.pdf",
    "source": "how-to/45-hide-personal-data-from-a-partner-or-an-ai-agent.md",
-   "sha256": "f2aa97f2318f03b2177e42c81823b402e4e7cb379a4bad599da95cd887d2b6d5",
+   "sha256": "b80df957684f91ac44e5a526d1ef0a4f9aa8c826738e8999f4e9458a0ff66fe1",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 5,
-   "bytes": 963170
+   "bytes": 792857
   },
   "g=46-let-ai-clients-sign-in-through-your-identity-provider": {
    "file": "pdf/guides/46-let-ai-clients-sign-in-through-your-identity-provider.pdf",
@@ -678,20 +678,20 @@
   "g=48-sign-in-to-the-console-through-your-identity-provider": {
    "file": "pdf/guides/48-sign-in-to-the-console-through-your-identity-provider.pdf",
    "source": "how-to/48-sign-in-to-the-console-through-your-identity-provider.md",
-   "sha256": "29b23eb494ccfd5d9a1073d2ccb2916262ca787da3ec30d01b72fa37d53316eb",
+   "sha256": "62f3c32c345c0cd72b08b5237690040465b713a082125e19c739ff7e1dfbfab1",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 5,
-   "bytes": 434061
+   "bytes": 419977
   },
   "g=49-let-an-agent-write-with-a-person-approving-each-write": {
    "file": "pdf/guides/49-let-an-agent-write-with-a-person-approving-each-write.pdf",
    "source": "how-to/49-let-an-agent-write-with-a-person-approving-each-write.md",
-   "sha256": "22ab641c9d46d571a75a642835b06bc1a7b42d739188df32c4ea7bf299327176",
+   "sha256": "9ae88a14d3ef8fb37c132b83c14652c119bc777391e4aad4496e87be99b426f6",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 6,
-   "bytes": 582581
+   "bytes": 553656
   },
   "g=50-rotate-an-api-key-without-downtime": {
    "file": "pdf/guides/50-rotate-an-api-key-without-downtime.pdf",
@@ -705,20 +705,20 @@
   "g=51-see-queryapigate-in-your-traces": {
    "file": "pdf/guides/51-see-queryapigate-in-your-traces.pdf",
    "source": "how-to/51-see-queryapigate-in-your-traces.md",
-   "sha256": "01c25d7bd525d075a5a92a50445897068dddf119a3352e953493f72268696feb",
+   "sha256": "8367c760a447df81f29de26f81825f378ec818d502063f704ed5f5a701a701c0",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 3,
-   "bytes": 352192
+   "bytes": 341053
   },
   "g=52-give-a-partner-a-quota-and-a-concurrency-cap": {
    "file": "pdf/guides/52-give-a-partner-a-quota-and-a-concurrency-cap.pdf",
    "source": "how-to/52-give-a-partner-a-quota-and-a-concurrency-cap.md",
-   "sha256": "750665a515a0f3c2ce0620ac3f9221026bd25245c8ffa1c532bf16331c9af99b",
+   "sha256": "ad441d35e8e2757ab3e569c802fe3db00d579a4a96e8c6ecf44250819004da73",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-21",
+   "built": "2026-12-06",
    "pages": 4,
-   "bytes": 819150
+   "bytes": 660118
   },
   "g=53-send-the-audit-log-to-your-siem": {
    "file": "pdf/guides/53-send-the-audit-log-to-your-siem.pdf",
@@ -822,11 +822,11 @@
   "g=64-try-the-rust-data-plane": {
    "file": "pdf/guides/64-try-the-rust-data-plane.pdf",
    "source": "how-to/64-try-the-rust-data-plane.md",
-   "sha256": "9d1dc7977cd4ab0d6a741ab309f5fb77bc2c2e9d2e7d381167dc87e4016dc3d7",
+   "sha256": "783776e69cc1b6302e97aab3ab88c5792f7c7f267393dc77d416329e26cb6cb5",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-11-23",
-   "pages": 5,
-   "bytes": 492479
+   "built": "2026-12-06",
+   "pages": 6,
+   "bytes": 601365
   },
   "g=65-keep-runs-in-clickhouse": {
    "file": "pdf/guides/65-keep-runs-in-clickhouse.pdf",
@@ -854,6 +854,33 @@
    "built": "2026-11-23",
    "pages": 6,
    "bytes": 438769
+  },
+  "g=68-generate-a-typed-client": {
+   "file": "pdf/guides/68-generate-a-typed-client.pdf",
+   "source": "how-to/68-generate-a-typed-client.md",
+   "sha256": "484169cba8967e195d79286eebbfc6db9ffd658ca2bbc37c3f44b58e6107373f",
+   "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
+   "built": "2026-12-06",
+   "pages": 3,
+   "bytes": 315009
+  },
+  "g=69-move-a-spring-data-repository": {
+   "file": "pdf/guides/69-move-a-spring-data-repository.pdf",
+   "source": "how-to/69-move-a-spring-data-repository.md",
+   "sha256": "98389e365ce859f2685a0b3c16e90bbf56854027389b8b563e5122043f384d60",
+   "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
+   "built": "2026-12-06",
+   "pages": 8,
+   "bytes": 502972
+  },
+  "g=70-run-a-slow-query-as-a-job": {
+   "file": "pdf/guides/70-run-a-slow-query-as-a-job.pdf",
+   "source": "how-to/70-run-a-slow-query-as-a-job.md",
+   "sha256": "a54e508f00277e361d6c9233ad14bdaa00a4930a30c1baa8ea402245267e4765",
+   "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
+   "built": "2026-12-06",
+   "pages": 5,
+   "bytes": 398406
   },
   "p=agents-can-write-now": {
    "file": "pdf/blog/agents-can-write-now.pdf",
@@ -926,6 +953,15 @@
    "built": "2026-11-21",
    "pages": 4,
    "bytes": 387766
+  },
+  "p=the-data-plane-is-stable": {
+   "file": "pdf/blog/the-data-plane-is-stable.pdf",
+   "source": "blog/the-data-plane-is-stable.md",
+   "sha256": "8fde9970f1043c2428ef0fa862ce69ca6585322b98046d14f7b29e2ed20cdc6c",
+   "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
+   "built": "2026-12-06",
+   "pages": 3,
+   "bytes": 269218
   },
   "p=what-a-governed-call-costs": {
    "file": "pdf/blog/what-a-governed-call-costs.pdf",

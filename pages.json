@@ -784,6 +784,15 @@
   "url": "Guide.dc.html?g=70-run-a-slow-query-as-a-job"
  },
  {
+  "key": "p=the-data-plane-is-stable",
+  "title": "The data plane is stable. Here is what that promises.",
+  "kind": "blog",
+  "cat": "Release",
+  "md": "blog/the-data-plane-is-stable.md",
+  "url": "Guide.dc.html?p=the-data-plane-is-stable",
+  "date": "2026-12-06"
+ },
+ {
   "key": "p=pushed-when-the-data-changes",
   "title": "Pushed when the data changes",
   "kind": "blog",
