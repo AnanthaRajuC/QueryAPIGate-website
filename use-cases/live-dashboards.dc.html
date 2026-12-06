@@ -307,7 +307,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
           <div style="left:14px;right:14px;top:140px;display:grid;gap:6px">
             <span class="ucd-chip two"><span><img src="https://cdn.simpleicons.org/postgresql" alt="" width="14" height="14">PostgreSQL</span><small>NOTIFY · wakes it at once</small></span>
             <span class="ucd-chip two"><span><img src="https://cdn.simpleicons.org/sqlite" alt="" width="14" height="14">SQLite</span><small>polled every 1 s</small></span>
-            <span class="ucd-chip two"><span><img src="https://cdn.simpleicons.org/clickhouse" alt="" width="14" height="14">ClickHouse run store</span><small>polled · 1 s settle</small><span><span class="ucd-tag exp">Exp</span><a class="box-link" href="../Guides.dc.html?path=runstore" title="Guides for the run store">↗</a></span></span>
+            <span class="ucd-chip two"><span><img src="https://cdn.simpleicons.org/clickhouse" alt="" width="14" height="14">ClickHouse run store</span><small>polled · 1 s settle</small><span><span class="ucd-tag stable">Stable</span><a class="box-link" href="../Guides.dc.html?path=runstore" title="Guides for the run store">↗</a></span></span>
           </div>
         </div>
 
@@ -356,7 +356,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
       <span class="ucd-sarrow" aria-hidden="true">↓</span>
       <div class="ucd-sbox core"><small>The governed core</small><b>Identity → policy → execution → record</b><span>Each run is recorded as it completes: one history row and one event, in the same batch, on every instance.</span></div>
       <span class="ucd-sarrow" aria-hidden="true">↓</span>
-      <div class="ucd-sbox"><small>Shared store</small><b>The event log</b><span>Kept 24 h by default. PostgreSQL wakes the events server at once; SQLite and the ClickHouse run store (experimental) are polled every second.</span></div>
+      <div class="ucd-sbox"><small>Shared store</small><b>The event log</b><span>Kept 24 h by default. PostgreSQL wakes the events server at once; SQLite and the ClickHouse run store are polled every second.</span></div>
       <span class="ucd-sarrow" aria-hidden="true">↓</span>
       <div class="ucd-sbox"><small>Events server <span class="ucd-tag stable">Stable</span></small><b><code>queryapigate events</code></b><span>Thousands of streams per process. A key sees its own runs, the admin key sees all, and filters only narrow.</span></div>
       <span class="ucd-sarrow" aria-hidden="true">↓</span>
