@@ -812,6 +812,15 @@ export const docs = [
    (otherwise the newest is). href sends the card somewhere other than blog/<slug>.md, such as the changelog. */
 export const posts = [
  {
+  "slug": "the-data-plane-is-stable",
+  "title": "The data plane is stable. Here is what that promises.",
+  "date": "2026-12-06",
+  "cat": "Release",
+  "topic": "Operations",
+  "version": "0.58",
+  "summary": "QueryAPIGate 0.58 makes the Rust data plane stable: its binary, settings, chart values and X-QAG-Served-By, and its rule that a call it serves is answered and recorded as Python would. Which calls it serves, and what passes between the two, are left out on purpose. The six terms it met, the ten review findings fixed in 0.57, and its limits."
+ },
+ {
   "slug": "pushed-when-the-data-changes",
   "title": "Pushed when the data changes",
   "date": "2026-11-17",
