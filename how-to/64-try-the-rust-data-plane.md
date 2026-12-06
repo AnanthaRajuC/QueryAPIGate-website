@@ -1,15 +1,16 @@
-# How to try the Rust data plane in front of `/q/` (experimental)
+# How to try the Rust data plane in front of `/q/`
 
 **Time:** 10 minutes. **You'll end up with:** the data plane on your public port, serving your saved-query reads
 itself, Python behind it doing everything else, and a way to see which calls it served.
 
 The data plane is a second process, `queryapigate-dataplane`, in the Docker image beside Python. For the calls it
 serves, it measured 3 to 9 times the calls a second per core of Python on its own, with p99 2 to 20 times lower
-([Performance, v5](../documentation/PERFORMANCE_V5.md)). It is **experimental**
-([ADR 0028](../documentation/adr/0028-rust-data-plane-prototype.md),
-[ADR 0030](../documentation/adr/0030-shipping-the-data-plane.md)): what it serves, its settings and its headers may
-change in a minor release. It isn't in the PyPI package, and it isn't for a deployment that needs FIPS 140 - its
-cryptography isn't a validated module.
+([Performance, v5](../documentation/PERFORMANCE_V5.md)). It is **stable** since 0.58
+([ADR 0030](../documentation/adr/0030-shipping-the-data-plane.md)): its settings, the chart's values and
+`X-QAG-Served-By` are under the compatibility promise, and a call it serves is answered as Python would answer it.
+Which calls it serves may grow in a later release. It isn't in the PyPI package, and it isn't for a deployment that
+needs FIPS 140 - its cryptography isn't a validated module. Its limits are in
+[DEPLOYMENT.md](../documentation/DEPLOYMENT.md#a-rust-data-plane-in-front-of-q).
 
 ## What it serves, and what it leaves to Python
 
@@ -116,7 +117,7 @@ dataplane:
 
 ```bash
 helm upgrade --install qag oci://ghcr.io/anantharajuc/charts/queryapigate -f values.yaml
-kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.56.0: listening on 0.0.0.0:5000, ...
+kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.58.0: listening on 0.0.0.0:5000, ...
 ```
 
 Behind the chart's ingress it serves as above: the chart sets `QUERYAPIGATE_TRUST_PROXY=1`, and the data plane reads
@@ -130,7 +131,7 @@ plane on port 5000. Both need the same secret, settings and store.
 
 ```bash
 export QUERYAPIGATE_DATAPLANE_SECRET="$(openssl rand -hex 32)"   # at least 16 characters; the same for both
-IMAGE=ghcr.io/anantharajuc/queryapigate:0.56.0
+IMAGE=ghcr.io/anantharajuc/queryapigate:0.58.0
 docker run -d --name qag -p 5000:5000 -v qag-data:/data --env-file qag.env \
     -e QUERYAPIGATE_DATAPLANE_SECRET -e QUERYAPIGATE_BIND=127.0.0.1:5001 "$IMAGE"
 docker run -d --name qag-dataplane --network container:qag -v qag-data:/data --env-file qag.env \

@@ -616,9 +616,18 @@ export const guides = [
   "slug": "69-move-a-spring-data-repository",
   "title": "Move a Spring Data repository onto saved queries",
   "cat": "Queries",
+  "time": "25 min",
+  "timeMin": 25,
+  "outcome": "A JPA entity's table served as REST endpoints - its findAll, findById and findBy... methods and its @Querys as saved queries, generated from the table and imported from the Java rather than written by hand, then checked for plans that would read the table whole."
+ },
+ {
+  "num": "70",
+  "slug": "70-run-a-slow-query-as-a-job",
+  "title": "Run a slow query as a job, and have your backend told when it's done",
+  "cat": "Events & exports",
   "time": "20 min",
   "timeMin": 20,
-  "outcome": "A JPA entity's table served as REST endpoints - its findAll, findById and findBy... methods as saved queries, generated from the table rather than written by hand, then checked for plans that would read the table whole."
+  "outcome": "A month-end report that takes longer than a request should, called as an API anyway - the call answers at once with a job, the report runs in the background, and your backend gets a signed POST when it's ready and fetches the CSV."
  }
 ];
 

@@ -372,7 +372,21 @@ nothing that isn't listed here.
 | `QUERYAPIGATE_CDC_SOURCES` | unset | Debezium sources as JSON, for deployments configured only by environment; `/api/v1/cdc-sources` manages them otherwise. |
 | `QUERYAPIGATE_EMBEDDING_URL`, `QUERYAPIGATE_EMBEDDING_MODEL`, `QUERYAPIGATE_EMBEDDING_API_KEY` | unset | An OpenAI-compatible embeddings endpoint (the full URL, such as Ollama's, vLLM's or LiteLLM's `/v1/embeddings` - not tested in CI), its model and token, for `embed` parameters (experimental). |
 
-**The Rust data plane** (experimental - [DEPLOYMENT.md](DEPLOYMENT.md#a-rust-data-plane-in-front-of-q))
+**Async jobs and webhooks** (experimental - [async jobs](API.md#async-jobs), [webhooks](API.md#webhooks))
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `QUERYAPIGATE_JOBS` | off | A call sent with `Prefer: respond-async` is answered `202` and run in the background; off, the preference is ignored. |
+| `QUERYAPIGATE_JOB_WORKERS` | `2` | Jobs one server process runs at a time, on threads of their own (1-64). |
+| `QUERYAPIGATE_JOB_TIMEOUT` | `3600` | A job's time limit in seconds, in place of `QUERYAPIGATE_QUERY_TIMEOUT` (at most 86400). A key's own `query_timeout` still applies. |
+| `QUERYAPIGATE_JOB_MAX_QUEUED` | `10` | Jobs one caller may have queued or running; more is `429 too_many_jobs`. |
+| `QUERYAPIGATE_JOB_RETENTION_HOURS` | `24` | Hours a job's result is kept (1-168); the job itself is kept a week. |
+| `QUERYAPIGATE_JOB_RESULT_MAX_BYTES` | `67108864` (64 MiB) | A job's result at most, gzipped; larger fails the job with `job_result_too_large`. |
+| `QUERYAPIGATE_WEBHOOKS` | off | Deliver webhooks: each one's events POSTed, signed, by whichever instance holds its lease. Off, webhooks can be set up and wait. |
+| `QUERYAPIGATE_WEBHOOK_ALLOWED_HOSTS` | unset - none | Hosts a webhook may reach though they resolve to a private, loopback or link-local address - a receiver inside your network, on purpose. Comma-separated. |
+| `QUERYAPIGATE_WEBHOOK_ALLOW_HTTP` | off | For development: a webhook may be `http://` to `localhost`. |
+
+**The Rust data plane** ([DEPLOYMENT.md](DEPLOYMENT.md#a-rust-data-plane-in-front-of-q))
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -877,10 +891,20 @@ Plain manifests of the PostgreSQL shape, kept in step with the chart by a test:
 
 ## A Rust data plane in front of /q/
 
-> **Experimental** - outside the compatibility promise ([what that means](../CHANGELOG.md#versioning-and-compatibility)):
-> decided go in 0.44 ([ADR 0028](adr/0028-rust-data-plane-prototype.md)) and shipped in the image and the chart
-> ([ADR 0030](adr/0030-shipping-the-data-plane.md)); what it serves, its settings and its headers may change before it
-> graduates.
+> **Stable** since 0.58, under the compatibility promise ([what that means](../CHANGELOG.md#versioning-and-compatibility)):
+> the `queryapigate-dataplane` binary in the image, its settings (`QUERYAPIGATE_DATAPLANE_*` and `QUERYAPIGATE_BIND`),
+> the Helm chart's `dataplane` values, `X-QAG-Served-By`, and its rule: a call it serves is answered as Python would
+> answer it, header for header, and recorded as Python records it
+> ([ADR 0030](adr/0030-shipping-the-data-plane.md)). Which calls it serves is not part of the promise: a later release
+> may serve more, and any call it forwards is answered by Python as before. What passes between it and Python - the
+> `X-QAG-` headers it adds, its plans, the `/internal/` routes - is private to one release. Settings and chart values
+> may still be added; none is removed or renamed except through the deprecation process. Limits: it serves reads of
+> saved queries on PostgreSQL, MySQL and MariaDB, with a scoped key in the `default` workspace, from the second call
+> with that key on, and forwards everything else to Python
+> ([which calls](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/64-try-the-rust-data-plane.md#what-it-serves-and-what-it-leaves-to-python));
+> with tracing on it serves nothing; it isn't in the PyPI package, and isn't for FIPS 140; without a run store, one
+> pod records about 17,000 of its runs a second; a data plane and a Python from different releases serve nothing
+> through it.
 
 A second process, `queryapigate-dataplane` in the image, can take the public port and serve saved-query reads itself,
 from plans the Python server gives it, forwarding everything else to Python unchanged. For the calls it serves it
@@ -1892,7 +1916,7 @@ tag.
   object's own field (`connection_name`). "Role" is two things, always said apart: an API key's *role*, a template of
   grants (`/api/v1/roles`), and an administrator's `role`, what they may do (owner, admin, developer, auditor). The
   routes outside `/api/v1` keep their original snake_case (`/execute_sql`).
-- **Lists that grow are paged** - `/history`, `/audit`, `/write-requests`: `limit`, and the response's
+- **Lists that grow are paged** - `/history`, `/audit`, `/write-requests`, `/jobs`: `limit`, and the response's
   `next_cursor`, sent back as `cursor` for the next page (`null` on the last). Every other list is complete in one
   answer - what an administrator configures (queries, connections, deleted connections, keys, roles), or a window
   with its own `limit` (an export's newest `runs`). Paging may be added to one later, opt-in: without `limit`, still
@@ -3761,6 +3785,170 @@ the last reported change.
 `queryapigate events` runs the queries itself, so it needs the main server's database drivers and network access;
 and on a `jdbc` or `h2` connection a change to any table re-runs every live query on it.
 
+## Async jobs
+
+> **Experimental** - new in this release ([ADR 0035](adr/0035-async-jobs-and-webhooks.md)): `Prefer: respond-async`,
+> the `/api/v1/jobs` routes, a job's fields, the `job.finished` event and the settings may change. Off unless
+> `QUERYAPIGATE_JOBS` is on ([what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
+
+A query that takes minutes - a month-end report, a large aggregation on a warehouse - can still be an API. Send the
+call with `Prefer: respond-async` (RFC 7240) and it isn't run in the request: it is answered `202 Accepted` with a
+`Location` to poll, and run in the background.
+
+```http
+POST /q/month_end_report HTTP/1.1
+Prefer: respond-async
+X-API-Key: ...
+
+{"params": {"month": "2026-11"}, "format": "csv"}
+```
+
+```http
+HTTP/1.1 202 Accepted
+Location: /api/v1/jobs/job_8f2c1a9e04b7d3e15c6a2b9f0d4e7a31
+Preference-Applied: respond-async
+Retry-After: 2
+
+{"id": "job_8f2c1a9e04b7d3e15c6a2b9f0d4e7a31", "status": "queued", "query": "month_end_report", "kind": "saved", ...}
+```
+
+- **Where:** `/q/<name>` (GET or POST) and `/execute_sql`. A MongoDB saved query, an MCP tool call and a live query
+  ignore the preference, as RFC 7240 allows, and so does a server with jobs off: the answer is the synchronous one,
+  with no `Preference-Applied` - that's how a client tells.
+- **Checked before the 202:** everything a synchronous call checks - the caller's grants and the query's reach, the
+  parameters against their rules, the statement against `allowed_tables`, writes and `allowed_write_ops`, masking, the
+  body's size, rate limits and the usage quota. A call that would be refused is refused the same way, at once. The
+  job counts as a call when it's accepted; its rows count as they're produced.
+- **The whole result:** a job runs the query as `?stream=true` does (`QUERYAPIGATE_STREAM_MAX_ROWS` caps it), in
+  `json`, `ndjson`, `csv`, `tsv` or `parquet`. `page`, `page_size` and `cursor` are `400 invalid_paging`; another
+  format is `400 invalid_format`.
+- **Writes** may be jobs, under the same rules as the call; a write runs as the paged call does, in a page as large as
+  the server allows. `Idempotency-Key` applies when it's sent: a retried submit gets the same job back
+  (`Idempotent-Replayed: true`), for a read or a write.
+- **At most `QUERYAPIGATE_JOB_MAX_QUEUED`** (default 10) jobs queued or running per caller: more is
+  `429 too_many_jobs`.
+
+**Running.** Each `queryapigate serve` process runs `QUERYAPIGATE_JOB_WORKERS` jobs at a time (default 2), on threads
+of their own - never the request threads - oldest first, from a queue in the store that every instance shares. A job
+runs as its caller **as they are when it starts**: a key revoked, deactivated or expired while it waited, an
+administrator removed, a role deleted fails it with `unauthorized`. It runs through the same code as the call, so
+masking, `max_concurrent`, the query's own limits, history (`transport: "job"`) and tracing apply.
+`QUERYAPIGATE_JOB_TIMEOUT` (default an hour) is its time limit, in place of `QUERYAPIGATE_QUERY_TIMEOUT`; a key's own
+`query_timeout`, and a `timeout` the call asked for, still bound it.
+
+A job whose server process stopped while it ran is run again once, by any instance, once its lease lapses (a minute);
+a second stop fails it with `job_interrupted`. A write is never run again: it may have committed, so it fails with
+`job_interrupted` at once, saying so.
+
+### The job resource
+
+| Route | What |
+|---|---|
+| `GET /api/v1/jobs/{id}` | The job: `status` (`queued`, `running`, `succeeded`, `failed`, `cancelled`), its times, `rows`, and `result_url` once succeeded, or `error` (`{error, code}`) once failed. `Retry-After` while queued or running. Its caller also sees `request` - the query string and body it was sent with. |
+| `GET /api/v1/jobs/{id}/result` | The result, as the call would have sent it (`Content-Type`, `Content-Disposition`, `X-Row-Count`). Sent gzipped as it's stored to a client that accepts gzip. `409 job_not_succeeded` before it has one; `410 job_result_expired` once it's gone. |
+| `DELETE /api/v1/jobs/{id}` | Cancel. A queued job never runs (`200`, `cancelled`). A running one is stopped at its next row (`202`, `cancel_requested: true`), on whichever instance runs it - a statement that hasn't produced a row yet runs until it does or its time limit ends it. A write already committed stays committed. `409 job_finished` for a job that already ended. |
+| `GET /api/v1/jobs` | The caller's jobs, newest first: `limit` (default 50, at most 200), `cursor` (the last page's `next_cursor`), `status`, `query`. |
+
+- **A job is its caller's.** Another key or user gets `404 job_not_found` for it, as for one that never existed - and
+  a new key given a deleted key's name doesn't get the old key's jobs. An administrator whose role has `jobs.read`
+  (owners and admins) sees every job of the workspace in the list (`?mine=true` for their own) and by id, with its
+  `caller` - never its `request` (parameter values can be personal data) or its result. With `jobs.cancel` they may
+  cancel one, which is audited (`cancel_job`).
+- **Results are kept** gzipped in the store for `QUERYAPIGATE_JOB_RETENTION_HOURS` (default 24), up to
+  `QUERYAPIGATE_JOB_RESULT_MAX_BYTES` compressed (default 64 MiB). A larger result fails the job with
+  `job_result_too_large`: deliver it with an [export](#exports-to-object-storage) instead. The job itself is kept a
+  week.
+- **IDs** are `job_` and 128 random bits.
+- **`/metrics`** gains `queryapigate_jobs{status}` (queued and running, across instances),
+  `queryapigate_jobs_oldest_queued_seconds` and `queryapigate_jobs_running_here`.
+
+**Hearing it finished.** When a job ends, a `job.finished` event goes to the event log - `job`, `status`, `query`,
+`version`, `connection_name`, `rows`, `result_url`, and `error` for a failed one; never rows. Its `status` filter is
+`success` for a succeeded job and `error` for a failed or cancelled one. A key sees its own on
+[`/events`](#live-events-server-sent-events) (`?type=job.finished`), so an app holding a stream hears its job is done,
+and a [webhook](#webhooks) can POST it to a backend. The app then fetches `result_url` with its own credentials.
+
+## Webhooks
+
+> **Experimental** - new in this release ([ADR 0035](adr/0035-async-jobs-and-webhooks.md)): the `/api/v1/webhooks`
+> routes, the event types and filters, the payload and the settings may change, and it has a security review to pass
+> before it graduates. Off unless `QUERYAPIGATE_WEBHOOKS` is on - webhooks can be set up before, and wait
+> ([what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
+
+A webhook is a subscription to a workspace's event log, delivered by POST - so a CRM, a ticketing system or a
+serverless function hears of a run, a finished job, an agent's write waiting for approval or a live query's change
+without holding a connection open.
+
+```json
+POST /api/v1/webhooks
+{"name": "crm-sync", "url": "https://crm.example.com/hooks/queryapigate",
+ "types": ["job.finished", "query.run"], "filters": {"query": "new_signups", "status": "success"}}
+```
+
+The answer holds `secret` - `whsec_` and 32 random bytes - shown this once: the receiver checks each POST's signature
+with it. It's stored encrypted like a connection password (`queryapigate rekey` moves it to a new key).
+
+| Field | What |
+|---|---|
+| `url` | `https://` only. `http://` only to `localhost`, with `QUERYAPIGATE_WEBHOOK_ALLOW_HTTP=1`, for development. No credentials in it. |
+| `types` | Which events: `query.run` (a run, saved or ad-hoc), `job.finished` ([Async jobs](#async-jobs)), `write_request.created` (an agent's write waiting for approval, ADR 0008 - never its arguments), `live.changed` (a [live query](#live-queries)'s result changed - the query, never its rows). |
+| `filters` | The event stream's: `query`, `connection`, `status` (`success` or `error`), `kind` (`saved` or `adhoc`). They narrow, never widen. |
+| `as_key` | An API key's name: the webhook gets what that key sees on `/events` - its own runs and jobs. Without it, every event of the workspace. |
+| `active` | `false` pauses it; switched back on, it resumes from where it stopped. |
+| `description` | For people. |
+
+**The request** follows the [Standard Webhooks](https://www.standardwebhooks.com) specification, so a receiver can
+use its libraries: one event per POST, the body `{"id", "type", "occurred_at", "data"}` - `data` the event as the stream
+sends it - with these headers:
+
+- `webhook-id`: the event's id, the same on every retry - a receiver drops a repeat;
+- `webhook-timestamp`: seconds since the epoch;
+- `webhook-signature`: `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>`, keyed by the
+  secret's bytes (base64-decoded, without `whsec_`).
+
+`POST /api/v1/webhooks/{name}/rotate` makes a new secret, shown once; the old one signs too for `grace_minutes`
+(default a day, `0` stops it at once), each signature space-separated in `webhook-signature`, so the receiver can roll
+over without refusing one. `DELETE .../previous` ends that early.
+
+**Delivery.** At least once, in event order, per webhook: each has a cursor - the last event acknowledged - and a
+lease in the store, so one instance delivers it at a time. A `2xx` within 10 seconds acknowledges; anything else - a
+status, a timeout, a refused connection, a redirect (never followed) - is retried after 10 s, 1 min, 10 min, 1 h, then
+every 6 h. An event that is about to age out of the log (`QUERYAPIGATE_EVENTS_RETENTION_HOURS`) before it's delivered
+is skipped and counted as **dropped** - on the webhook's `delivery.dropped`, and in `/metrics` - never silently. A
+webhook that has acknowledged nothing for 24 hours is `failing`, and raises the `webhook_failing` alert. One request
+at a time keeps the order: a receiver that takes 100 ms caps a webhook at about 10 events a second - for every run
+of a busy server, the [run store](DEPLOYMENT.md#a-clickhouse-run-store) or `/events` is the tool.
+
+`GET /api/v1/webhooks/{name}` shows how delivery stands: `delivery.last_event_id`, `delivered`, `dropped`,
+`last_delivered_at`, `attempts`, `next_attempt_at`, `last_error` (a status, or why there was none in fixed words -
+`connection refused`, `no answer within 10 s`, a TLS or SSRF refusal; never the response's body, and never an
+exception's own text, which is in the server's log), `failing_since` and `failing`. `POST .../test` sends a
+`webhook.test` event at once and answers with the status it got.
+
+**Connecting.** A name that resolves to several addresses - `localhost` to `::1` and `127.0.0.1`, a receiver with IPv6
+and IPv4 - is tried address by address, in the resolver's order, until one answers; each was checked first.
+
+**Where a webhook may point.** It makes the server send requests to a URL an administrator chose, so:
+
+- the host is resolved when each request is made, and every address it resolves to must be a public one - loopback,
+  private (RFC 1918, RFC 4193), link-local (which includes the cloud metadata service at `169.254.169.254`), CGNAT,
+  multicast and unspecified addresses are refused, unless the host is listed in `QUERYAPIGATE_WEBHOOK_ALLOWED_HOSTS`
+  (comma-separated, for a receiver inside your network on purpose);
+- the connection goes to the address checked, so the name can't be rebound between the check and the connect - TLS
+  still checks the certificate against the name;
+- no redirect is followed, and at most 4 KiB of the response is read, then discarded;
+- with `HTTPS_PROXY` set, the request goes through the proxy (`CONNECT host:port`), after the same check - the proxy is
+  then your egress control (`NO_PROXY` is honoured).
+
+| Route | Capability |
+|---|---|
+| `GET /api/v1/webhooks`, `GET /api/v1/webhooks/{name}` | `webhooks.read` - owners, admins, developers |
+| `POST /api/v1/webhooks`, `PATCH`/`DELETE /api/v1/webhooks/{name}`, `POST .../rotate`, `DELETE .../previous`, `POST .../test` | `webhooks.write` - owners and admins; audited |
+
+A webhook belongs to one workspace and sees only its events. Configuration as code manages them as the `webhooks`
+kind, and the Console's **Delivery -> Webhooks** screen lists them with their delivery, creates, tests, rotates and
+removes them. **Delivery -> Jobs** lists the workspace's jobs for a role with `jobs.read`, and cancels one.
+
 ## Alerts
 
 > **Stable** since 0.20, under the compatibility promise ([what that means](../CHANGELOG.md#versioning-and-compatibility)). New kinds and fields may still be added - a
@@ -3811,6 +3999,7 @@ already reported or dismissed. `target` names what to fix: a `key`, `query`, `co
 | `writes_awaiting_approval` | warning | AI agents' writes are waiting for a person to approve them; each expires unapproved after `QUERYAPIGATE_WRITE_APPROVAL_MINUTES` |
 | `sso_unreachable` | critical | Console sign-in through SSO is on, but the identity provider's metadata can't be fetched - nobody can sign in that way; open sessions keep working |
 | `agent_unusual_volume` | warning | An AI agent read at least `QUERYAPIGATE_ALERT_AGENT_ROWS` rows over MCP in the last hour, and ten times its own average hour - see [Agent usage](#agent-usage) |
+| `webhook_failing` | warning | A [webhook](#webhooks) has acknowledged nothing for 24 hours (experimental); it keeps retrying every 6 hours, and events that age out meanwhile are counted as dropped |
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -4399,6 +4588,131 @@ reads the catalogue, as the schema browser does; saving what it made needs `quer
 as a file. [How-to 69](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/69-move-a-spring-data-repository.md)
 moves a repository end to end.
 
+## Spring Data repositories, imported
+
+> **Experimental**: new in 0.57 (the rest of a production test's repository methods - the ones a table's keys don't
+> make); which methods are imported, the SQL a derived name or a JPQL query becomes, the names and types of its
+> parameters, and the report may change before it graduates.
+
+[Generated queries](#generated-queries) start from the table. A repository says more than its table: the `@Query`s
+someone wrote, the `findBy...` names Spring Data turns into SQL, their order and their limits. **Importing** reads
+those from the Java source - repository interfaces and the entity classes they name, with no Java toolchain and
+nothing compiled - and writes each query method as a [configuration file](#configuration-as-code)'s `queries`.
+Nothing is saved until you choose:
+
+~~~bash
+queryapigate import-spring-repository shop src/main/java/com/acme --names camel --out imported.yaml
+queryapigate config diff imported.yaml
+queryapigate config apply imported.yaml
+~~~
+
+The command line reads `.java` files and folders (every `.java` file under them); the route takes the files' text:
+
+~~~bash
+jq -n --rawfile repo AssetRepository.java --rawfile entity Asset.java \
+  '{sources: [{name: "AssetRepository.java", text: $repo}, {name: "Asset.java", text: $entity}]}' |
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" -d @- \
+  http://localhost:8000/api/v1/connections/shop/import-spring-repository
+~~~
+
+~~~json
+{"queries": [
+  {"name": "asset_findByOwnerIdAndStatus", "connection_name": "shop",
+   "description": "Assets of one owner, by status. (AssetRepository.findByOwnerIdAndStatus)",
+   "sql": "SELECT \"id\", \"asset_code\", ... FROM \"asset\" WHERE \"owner_id\" = :ownerId AND \"status\" = :status",
+   "parameters": {"ownerId": {"type": "int", "description": "asset.owner_id (bigint)"},
+                  "status": {"type": "str", "enum": ["ACTIVE", "RETIRED"], "max_length": 16,
+                             "description": "asset.status (varchar(16))"}},
+   "keyset": ["\"id\""]},
+  {"name": "asset_codesOf", "connection_name": "shop", "description": "AssetRepository.codesOf",
+   "sql": "SELECT a.id, a.asset_code FROM asset a WHERE a.owner_id = :ownerId",
+   "parameters": {"ownerId": {"type": "int", "description": "asset.owner_id (bigint)"}}}],
+ "methods": [
+  {"repository": "AssetRepository", "method": "findByOwnerIdAndStatus",
+   "signature": "List<Asset> findByOwnerIdAndStatus(Long ownerId, AssetStatus status)", "kind": "derived",
+   "status": "imported", "query": "asset_findByOwnerIdAndStatus", "reason": null, "notes": [], "problems": []},
+  {"repository": "AssetRepository", "method": "codesOf", "signature": "List<Object[]> codesOf(Long ownerId)",
+   "kind": "native", "status": "imported", "query": "asset_codesOf", "reason": null, "notes": [], "problems": []},
+  {"repository": "AssetRepository", "method": "softDelete", "signature": "int softDelete(Long id)", "kind": "jpql",
+   "status": "skipped", "query": null, "reason": "it writes (@Modifying, INSERT/UPDATE/DELETE): ...",
+   "notes": [], "problems": []}],
+ "notes": ["The CRUD methods a repository inherits (findAll, findById, ...) are not imported: ..."]}
+~~~
+
+Every method of every repository (an interface extending `Repository`, `CrudRepository`, `JpaRepository` and their
+kin, or one with `@RepositoryDefinition`) has an entry in `methods`: `imported` with the query it became, or `skipped`
+with the `reason`. Its `kind` is `native`, `jpql`, `derived` or `other`. A query is named `<repository>_<method>` -
+`AssetRepository.findByStatus` is `asset_findByStatus` - and its description is the method's Javadoc, if it has one,
+and the method.
+
+What is imported:
+
+- **Native `@Query`s** (`nativeQuery = true`, or `@NativeQuery`), as written. `:name` and `?1` become parameters,
+  named by `@Param` or the Java parameter, and typed from the Java type. When the query reads one table and compares a
+  column with the marker (`owner_id = :ownerId`), the type comes from the column instead. `IN :ids` with a collection
+  becomes a list parameter. A query given as a constant (`value = Queries.BY_OWNER`), joined with `+`, or written as a
+  text block is read as Java would read it.
+- **Derived queries** - `findBy`, `readBy`, `getBy`, `queryBy`, `searchBy`, `streamBy`, `countBy`, `existsBy` - with
+  Spring Data JPA's keywords for a column: `Is`/`Equals`, `Not`, `LessThan`, `LessThanEqual`, `GreaterThan`,
+  `GreaterThanEqual`, `Before`, `After`, `Between`, `In`, `NotIn`, `IsNull`, `IsNotNull`, `True`, `False`, `Like`,
+  `NotLike`, `StartingWith`, `EndingWith`, `Containing`, `NotContaining`, `IgnoreCase` and `AllIgnoreCase`, `And`,
+  `Or`, `OrderBy...Asc/Desc`, `First`/`Top<n>` and `Distinct`. As in Spring, the caller's value for `StartingWith`,
+  `EndingWith` and `Containing` is text, never a pattern: `50%` finds `50%`, not everything starting with `50`.
+- **JPQL `@Query`s** that read one entity's columns: `SELECT a FROM Asset a WHERE a.x = :x AND (a.y > ?2 OR a.z IS
+  NULL) ORDER BY a.x DESC`, with `SELECT DISTINCT`, `SELECT COUNT(a)`, `SELECT a.x, a.y`, `LIKE`, `IN`, `BETWEEN`,
+  `IS [NOT] NULL` and `TRUE`/`FALSE`.
+
+The entity's table and columns come from its annotations - `@Entity(name)`, `@Table(name, schema)`, `@Column`,
+`@Id`, `@EmbeddedId`, `@Embedded` and `@AttributeOverride`, a `@ManyToOne` or `@OneToOne`'s join column (so
+`findByOwnerId` compares `owner_id`), `@Enumerated`, and the fields a `@MappedSuperclass` adds. A name with none is
+Spring Boot's physical naming (`assetCode` is `asset_code`); `naming: "standard"` keeps names as written, for an
+application that sets Hibernate's own strategy. An `@Enumerated(STRING)` parameter takes the enum's constants, an
+`ORDINAL` one their numbers.
+
+Rows come back as the entity's columns, named (never `*`), or a projection's: an interface of getters, a record, or a
+class with one constructor. A method returning many entities with no order of its own and no `First`/`Top` pages by a
+cursor on the `@Id` ([`keyset`](#cursor-pagination)). `countBy` returns one row, `count`; `existsBy` one row,
+`exists`. A `Pageable` or `Sort` parameter is dropped: QueryAPIGate pages every call itself, and the order is the
+method's - a caller can't choose another.
+
+What is skipped, with its reason - none of it guessed at:
+
+- Writes: `@Modifying`, a native or JPQL `INSERT`, `UPDATE` or `DELETE`, `deleteBy` and `removeBy`, and the CRUD
+  writes. A saved query can write
+  ([how-to 10](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/10-allow-a-saved-query-to-write-data.md)),
+  but the importer makes only reads.
+- Joins: a path through an association (`findByOwnerName`), a JPQL `JOIN`, a projection or return type that is
+  another entity, `IsEmpty` on a collection.
+- What runs as Java: SpEL (`#{...}`), a `default` or `static` method, a custom implementation's method, a dynamic
+  projection (`Class<T>`), an open projection (`@Value`), a `@Procedure` call, a named query.
+- JPQL beyond the subset: a function, a subquery, `GROUP BY`, `CASE`, `SELECT NEW`.
+- What QueryAPIGate reads differently: a bare `?` (number it `?1` or name it `:name`) and `{name}` in a native query.
+- The CRUD reads a repository inherits (`findAll`, `findById`): generate-queries makes those from the table's keys,
+  and a note says so.
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `sources` | - | 1 to 1000 `{"name", "text"}` objects: the repositories' and entities' Java source, each up to 2,000,000 characters |
+| `names` | `column` | `camel`: each column under its field's name (`asset_code AS "assetCode"`), as the entity's JSON had it |
+| `naming` | `spring` | `standard`: table and column names as written in the Java, not Spring Boot's `snake_case` |
+| `prefix` | - | Before each query's name: `legacy_` gives `legacy_asset_findByStatus` |
+| `collection` | - | The collection the queries go in |
+| `schema` | the connection's, or `@Table(schema)` | The tables' schema (PostgreSQL) or database (MySQL) |
+| `check` | `true` | `false`: don't look the tables up - types come from the Java alone |
+
+With `check`, each query's tables and columns are looked up in the connection's catalogue - read as the schema browser
+reads it; the imported SQL is never run - and a parameter compared with a column takes the column's type, its length
+as `max_length`, and an `ENUM` column's values. A table or column that isn't there is a `problem` on the method; the
+query is still made, for you to fix the mapping or the table. A catalogue that can't be read turns the check off with a
+note. A parameter is named as in the Java; one whose name QueryAPIGate reserves (`page`, `page_size`, `cursor`, ...) is
+renamed with a `Value` suffix, and the method's `notes` say so.
+
+On MySQL and MariaDB, a boolean field is compared with `1` and `0`, and `StartingWith`, `EndingWith` and
+`Containing` use `LOCATE` and `INSTR` rather than `LIKE`, so a `%` or `_` in the caller's value is only text.
+PostgreSQL, MySQL, MariaDB and SQLite; another connection type is a `400 unsupported_operation`. A file that can't be
+read as Java is left out with a note naming the file and line, and the methods that needed its types are skipped. The
+route needs `connections.read`, as generate-queries does; saving what it made needs `queries.write`.
+
 ## Client SDKs
 
 `/openapi.json` is a complete, valid OpenAPI 3.0 document (checked in CI against the official validator), so a typed
@@ -4581,6 +4895,17 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `result_shape_changed` | 500 | An export's value doesn't fit its column's described type: the query's result has changed shape - describe it again |
 | `query_busy` | 429 | The saved query already has its own `max_concurrent` runs in progress, across every caller; retry when one finishes (`Retry-After: 1`) |
 | `query_share` | 503 | The saved query is slow right now and already holds its share of this server process's request threads (`QUERYAPIGATE_QUERY_SHARE`); retry when one of its runs finishes (`Retry-After: 1`) |
+| `jobs_disabled`, `webhooks_disabled` | 404 | [Async jobs](#async-jobs) are off on this server (`QUERYAPIGATE_JOBS`); a webhook's test send while [webhooks](#webhooks) are off (`QUERYAPIGATE_WEBHOOKS`) - they can be set up, and wait |
+| `too_many_jobs` | 429 | The caller already has `QUERYAPIGATE_JOB_MAX_QUEUED` jobs queued or running; retry when one ends |
+| `job_not_found` | 404 | No such job - or it's another caller's |
+| `job_not_succeeded` | 409 | The job has no result: it is still queued or running, failed or was cancelled (`job_status` says which) |
+| `job_result_expired` | 410 | The job's result was kept `QUERYAPIGATE_JOB_RETENTION_HOURS` and is gone: run it again |
+| `job_finished` | 409 | Cancelling a job that already ended (`job_status` says how) |
+| `job_timeout`, `job_interrupted`, `job_result_too_large` | - | Never answered: a failed job's `error.code` - it ran past `QUERYAPIGATE_JOB_TIMEOUT`; its server process stopped while it ran (a write, or a read for the second time); its result was over `QUERYAPIGATE_JOB_RESULT_MAX_BYTES` |
+| `webhook_not_found`, `webhook_exists` | 404, 409 | No webhook of that name; one of that name already exists |
+| `invalid_url` | 400 | A webhook's URL isn't `https://host/path` (or `http://localhost` with `QUERYAPIGATE_WEBHOOK_ALLOW_HTTP=1`), or holds credentials or a fragment |
+| `webhook_target_refused` | 400 | A webhook's host resolves to an address that isn't public, and isn't in `QUERYAPIGATE_WEBHOOK_ALLOWED_HOSTS` |
+| `webhook_rotation_pending` | 409 | The webhook's previous secret is still in its grace period: end it (`DELETE .../previous`) before rotating again |
 | `query_failed` | 500 | The database rejected the query (`detail` has why, where shown) |
 | `driver_missing` | 500 | The database driver isn't installed on the server, or is too old (DuckDB before 1.2) |
 | `connection_misconfigured` | 400, 500 | The connection's settings are incomplete (no database file, a missing environment variable, JDBC fields) |
@@ -5711,7 +6036,7 @@ write connections, destinations, roles, saved queries, API keys, descriptions an
 
 | Argument | Meaning |
 |---|---|
-| `--kinds` `KINDS` | only these, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports) |
+| `--kinds` `KINDS` | only these, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports, webhooks) |
 | `--examples` | include the bundled examples too |
 | `--out` `OUT` | write to this file instead of stdout |
 | `--server` `URL` | a running server's base URL, instead of this home's store - the key in QAG_API_KEY (an owner's) |
@@ -5748,7 +6073,7 @@ copy saved queries from one running server to another - development to staging t
 |---|---|
 | `--from` `URL` | the server to copy from - its key in QAG_FROM_API_KEY (or QAG_API_KEY) (required) |
 | `--to` `URL` | the server to copy to - an owner's key in QAG_TO_API_KEY (or QAG_API_KEY) (required) |
-| `--kinds` `KINDS` | what to copy, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports; default: queries,descriptions - connections, keys and roles differ by environment) (default `queries,descriptions`) |
+| `--kinds` `KINDS` | what to copy, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports, webhooks; default: queries,descriptions - connections, keys and roles differ by environment) (default `queries,descriptions`) |
 | `--prune` | also delete, on --to, what a file put there and --from no longer has |
 | `--dry-run` | say what would change on --to; change nothing |
 | `--json` | the result as JSON, for a script |
@@ -5879,6 +6204,24 @@ experimental: generate tables' read queries - each one's list and its lookups by
 | `--prefix` `PREFIX` | before each query's name: asset_ gives asset_orders_list (default ``) |
 | `--collection` `COLLECTION` | the collection the queries go in |
 | `--schema` `SCHEMA` | the tables' schema (PostgreSQL) or database (MySQL), if not the connection's |
+| `--out` `OUT` | write to this file instead of stdout |
+| `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
+| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+
+### `queryapigate import-spring-repository`
+
+experimental: import Spring Data repositories' query methods - native and JPQL @Query, findBy... names - from Java source, as a configuration file for config diff and config apply, with every method that was not imported and why
+
+| Argument | Meaning |
+|---|---|
+| `connection` | the connection the queries run on |
+| `PATH` | Java files, or folders read for *.java: the repositories and their entities (several) |
+| `--names` `NAMES` | camel: each column under its field's name, as the entity's JSON had it (created_at AS "createdAt") (one of `column`, `camel`; default `column`) |
+| `--naming` `NAMING` | how fields and entities become columns and tables where @Column and @Table don't say: spring is Spring Boot's default (assetCode is asset_code); standard is as written (one of `spring`, `standard`; default `spring`) |
+| `--prefix` `PREFIX` | before each query's name: app_ gives app_asset_findByAssetCode (default ``) |
+| `--collection` `COLLECTION` | the collection the queries go in |
+| `--schema` `SCHEMA` | the tables' schema (PostgreSQL) or database (MySQL), where @Table doesn't name one |
+| `--no-check` | don't look the tables and columns up on the connection - the Java alone |
 | `--out` `OUT` | write to this file instead of stdout |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
 | `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
@@ -9179,7 +9522,7 @@ within one database must hold *across catalogs*. Reviewed for its introduction (
 What remains before tier 1 is a release of unchanged shape and real-deployment use; agent writes (ADR 0008) are not
 offered on Trino, and the schema browser not showing keys or DDL is a capability gap, not a security one.
 
-### The Rust data plane (ADR 0028, a prototype)
+### The Rust data plane (ADR 0028, ADR 0030)
 
 A second process, `dataplane/`, can listen on the public port in front of the Python server. It serves `/q/<name>`
 reads itself from *plans* Python gives it, and forwards everything else unchanged
@@ -9621,6 +9964,61 @@ CORS and the security headers; `/metrics` behind its token. **Found, and fixed:*
 a new key, and the event log kept the old key's runs under it - the new key could resume from 0 and read its
 predecessor's runs of the last day. A key now sees no event from before it was created.
 
+### Async jobs (ADR 0035, experimental)
+
+A call sent with `Prefer: respond-async` is queued and run later by a runner thread, its result kept in the store. The
+risk is that the queue becomes a way around a check: a caller whose access ends while their job waits, a job seen by
+someone else, a queue that fills the store.
+
+- **Checked at the door, and again when it runs.** Everything a synchronous call checks happens before the `202`:
+  grants, the query's reach, parameter rules, `allowed_tables`, writes and `allowed_write_ops`, masking, the body's
+  size, rate limits and the quota. When the job starts, its caller is resolved again from what was stored - a key by
+  its workspace, name and creation time, an administrator by name and their role or membership there, a signed-in
+  user's role from their stored claims, the shared key only while it is still set, an open server only while still
+  open. A key revoked, deactivated, expired or now refusing the client's address fails the job (`unauthorized`); so
+  does a new key given a deleted one's name. A signed-in user's token is not checked again: its expiry was checked at
+  submission, and the role it maps to is looked up again.
+- **The same code path.** The job runs `run_named_query()` or `execute_sql_endpoint()` in a request context of its own,
+  `transport: "job"`, so masking, `max_concurrent`, the query's own limits and history apply as they do for a call.
+  MCP and live queries ignore the preference.
+- **A job is its caller's.** Its id is `job_` and 128 random bits, but ownership, not secrecy, protects it: another
+  caller gets `404 job_not_found` by id and never sees it listed. An administrator with `jobs.read` sees status only -
+  never the call's parameters, SQL or result; with `jobs.cancel` may cancel it, audited.
+- **Bounded:** `QUERYAPIGATE_JOB_MAX_QUEUED` jobs per caller, `QUERYAPIGATE_JOB_RESULT_MAX_BYTES` per result (gzipped),
+  kept `QUERYAPIGATE_JOB_RETENTION_HOURS`; the record a week; `QUERYAPIGATE_JOB_WORKERS` at a time per process, never on
+  request threads.
+- **Writes** run once: a write whose runner stopped is failed (`job_interrupted`), never retried. `Idempotency-Key` at
+  submission returns the same job.
+- **Limits:** a cancel stops a job at its next row - a statement that has produced none runs until it does or its time
+  limit ends it. Results are data at rest in the store, under the store's own protection - the same as history's
+  parameter values ([DATA_PROTECTION.md](DATA_PROTECTION.md)).
+
+### Webhooks (ADR 0035, experimental)
+
+A webhook makes the server send requests to a URL an administrator chose: the server-side request forgery case
+(OWASP API7), aimed at the server's own network - a cloud metadata endpoint, an internal admin port, the database.
+
+- **Who:** creating, changing, rotating, testing and deleting take `webhooks.write` (owners and admins), audited;
+  developers may read. Without `as_key` a webhook receives every event of its workspace - which a `webhooks.write`
+  holder can already read - and never another workspace's.
+- **Where it may point:** `https://` only (`http://` to `localhost` only with `QUERYAPIGATE_WEBHOOK_ALLOW_HTTP`). The
+  host is resolved when each request is made, and every address must be global: loopback, RFC 1918 and RFC 4193,
+  link-local (`169.254.169.254`), CGNAT, multicast, unspecified and IPv4-mapped forms of them are refused unless the
+  host is listed in `QUERYAPIGATE_WEBHOOK_ALLOWED_HOSTS`. The socket connects to the address checked - one lookup per
+  request, so DNS rebinding between check and connect has nothing to rebind - and TLS verifies the certificate
+  against the name. Tested against a resolver that answers a private address on its second lookup.
+- **Nothing comes back:** no redirect is followed; at most 4 KiB of the response is read and discarded; only its
+  status, or the connection's error, is kept. A response can't reach the API.
+- **Through a proxy** (`HTTPS_PROXY`), the request is `CONNECT host:port` after the same local check, and the proxy
+  resolves the name: there, the proxy is the egress control.
+- **What is sent:** events, never rows - a run's history fields (its parameter values when the query records them),
+  a job's id and `result_url`, an agent's write waiting (never its arguments), a live query's name. Masking and grants
+  apply when the result is fetched with credentials.
+- **The secret** (`whsec_` + 32 random bytes) is generated, shown once, stored encrypted with
+  `QUERYAPIGATE_ENCRYPTION_KEY` when set, moved by `queryapigate rekey`; in a configuration file only as a `${VAR}`,
+  held to `QUERYAPIGATE_SECRET_ENV_VARS`. Rotation signs with both for a grace period.
+- **Not yet reviewed:** both features ship experimental; a security review is a graduation term.
+
 ### Rate limiting and abuse prevention
 
 The rate limiter throttles both by source IP (server-wide) and, additively, by API key (`rate_limit` grant). Without
@@ -9905,6 +10303,9 @@ role's capabilities allow ([Administrators and admin roles](API.md#administrator
 | `write_requests` | An agent's write: its arguments, who asked, who approved or rejected it, the result | Caller, approver; the arguments may be personal | 30 days | `writes.approve` |
 | `destinations`, `exports` | Where exports go, with credentials encrypted or as references; each export's watermark - the last value of its incremental column it delivered | The watermark may be a value | Until deleted | `exports.read` (secrets masked) |
 | `cdc_sources` | Each Debezium Server that reports changes for live queries ([ADR 0033](adr/0033-live-queries.md)): its name, connection and `server_name`, its signing secret - encrypted with `QUERYAPIGATE_ENCRYPTION_KEY` when set - and the one before a rotation, and when a post last arrived | - | Until deleted; the old secret until its grace period ends or the next rotation | `connections.read` (never a secret) |
+| `jobs` | Each async job ([ADR 0035](adr/0035-async-jobs-and-webhooks.md), experimental): who sent it - a key's or user's name, a signed-in user's token claims, the client's address - the call (query, query string, body: **parameter values**, ad-hoc SQL), its status and error, and its **result**, gzipped | Caller; the parameters, claims and result may be personal | The result `QUERYAPIGATE_JOB_RETENTION_HOURS` (24 h by default); the job a week after it ends | Its caller; with `jobs.read` an administrator sees its status - never its parameters or result |
+| `webhooks` | Each webhook (ADR 0035, experimental): its URL, event types and filters, the key it acts as, its signing secret - encrypted with `QUERYAPIGATE_ENCRYPTION_KEY` when set - and the one before a rotation | - | Until deleted | `webhooks.read` (never a secret) |
+| `webhook_deliveries` | Where each webhook's delivery stands: the last event id delivered, counts, the last error (a status or the connection's reason, never the receiver's body) | - | Until its webhook is deleted | `webhooks.read` |
 | `instances` | Each running process: host name, process id, version | - | 1 day after it stops | `observe` |
 | `config_managed`, `config_applied` | What a configuration file manages, and each file applied, by its hash (ADR 0014) | - | Until deleted | `observe` |
 | `server_secrets` | Keys the server makes for itself - masking's `hash` key, unless `QUERYAPIGATE_MASK_KEY` is set | - | For the store's life | - |
@@ -9949,6 +10350,7 @@ held them. It deletes a second time a few seconds later, for runs that were stil
 | AI agents (MCP) | Rows, after masking, up to `QUERYAPIGATE_MCP_MAX_ROWS` a call; descriptions | What the agent keeps |
 | Exports (destinations) | A saved query's rows, after the export's masking, to the bucket or folder it names | Your storage |
 | Secret providers (Vault, AWS) | Requests for the secrets connections name (ADR 0015) | - |
+| Webhooks (experimental) | Each event of a webhook's types, as `/events` sends it - a run's history fields (its parameter values when the query records them), a finished job's id, status and `result_url`, an agent's write waiting (never its arguments), a live query's name - POSTed to the URL an administrator set. Never rows | The receiver's |
 
 ## What a deployer controls
 
@@ -9967,12 +10369,12 @@ A person who signs in to call QueryAPIGate is named `jwt:<subject>` - their emai
 and usage counts. To erase them:
 
 ```bash
-queryapigate history forget jwt:alice@example.com --dry-run   # how many runs, events and usage periods
+queryapigate history forget jwt:alice@example.com --dry-run   # how many runs, events, usage periods and jobs
 queryapigate history forget jwt:alice@example.com
 ```
 
-or `DELETE /api/v1/history?caller=jwt:alice@example.com` (owners only, `history.forget`). Their runs, events and usage
-counts - in the store and in Redis - are deleted, and the erasure is recorded in the audit log as `forget_caller` with the
+or `DELETE /api/v1/history?caller=jwt:alice@example.com` (owners only, `history.forget`). Their runs, events, usage
+counts - in the store and in Redis - and async jobs, with their parameters and results, are deleted, and the erasure is recorded in the audit log as `forget_caller` with the
 caller's SHA-256 and the counts, not their name. That record is pseudonymous: someone who already knows the name can
 confirm that it was erased - which is how you show a request was met - but it names no one to anyone who doesn't.
 Their quota's count for the period starts again.
@@ -9987,7 +10389,8 @@ What isn't erased, and what to say:
   your accountability obligations require. It is hash-chained (ADR 0012): an entry can't be removed without breaking
   the chain. A person who isn't an administrator isn't in it.
 - **Write requests** - an agent's, naming the caller - are kept 30 days, then deleted.
-- **Logs, traces and SIEM copies** are in your platforms, under their retention.
+- **Logs, traces and SIEM copies** are in your platforms, under their retention - and so is what a webhook's receiver
+  kept.
 - **The connected databases** are yours: QueryAPIGate doesn't hold their data.
 
 ## Cryptography
@@ -10040,7 +10443,7 @@ on a validated OpenSSL in FIPS mode, and that is a choice of platform.
   MySQL connections are outside the validated boundary unless your connector build uses the system's. Also outside
   QueryAPIGate's control: DuckDB's own TLS for remote files, and a JDBC or H2 connection's Java runtime - use a
   FIPS-configured JRE, or don't use them there.
-- **Leave the Rust data plane off** (experimental, [ADR 0030](adr/0030-shipping-the-data-plane.md)). Its cryptography -
+- **Leave the Rust data plane off** ([ADR 0030](adr/0030-shipping-the-data-plane.md)). Its cryptography -
   the Fernet passwords it decrypts, the SHA-256 and HMAC it hashes keys and masks with, its TLS - is ring and
   RustCrypto, not a validated module. It runs only when started (`dataplane.enabled` in the chart), so a deployment
   without it is unchanged.
@@ -16017,7 +16420,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: export
-              image: ghcr.io/anantharajuc/queryapigate:0.56.0
+              image: ghcr.io/anantharajuc/queryapigate:0.58.0
               command: ["queryapigate", "export", "example_rentals_since", "--out", "/exports/{name}_{date}.csv"]
               envFrom:
                 - secretRef:
@@ -16146,7 +16549,7 @@ queryapigate/
 ```yaml
 services:
   queryapigate:
-    image: ghcr.io/anantharajuc/queryapigate:0.56.0   # pin a version - upgrades should be deliberate
+    image: ghcr.io/anantharajuc/queryapigate:0.58.0   # pin a version - upgrades should be deliberate
     restart: unless-stopped
     env_file: .env
     environment:
@@ -16450,11 +16853,11 @@ From the changelog's [versioning policy](../CHANGELOG.md#versioning-and-compatib
 3. **Pin the target version** - never upgrade by accident:
 
    ```bash
-   pip install "queryapigate[server,postgres]==0.56.0"      # not just "queryapigate"
+   pip install "queryapigate[server,postgres]==0.58.0"      # not just "queryapigate"
    ```
 
    ```yaml
-   image: ghcr.io/anantharajuc/queryapigate:0.56.0           # not :latest
+   image: ghcr.io/anantharajuc/queryapigate:0.58.0           # not :latest
    ```
 
 ## During: just start it
@@ -21192,18 +21595,19 @@ about 75% and triples by 90%.
 # Guide 64: Try the Rust data plane in front of /q/
 Source: https://queryapigate.com/Guide.dc.html?g=64-try-the-rust-data-plane
 
-# How to try the Rust data plane in front of `/q/` (experimental)
+# How to try the Rust data plane in front of `/q/`
 
 **Time:** 10 minutes. **You'll end up with:** the data plane on your public port, serving your saved-query reads
 itself, Python behind it doing everything else, and a way to see which calls it served.
 
 The data plane is a second process, `queryapigate-dataplane`, in the Docker image beside Python. For the calls it
 serves, it measured 3 to 9 times the calls a second per core of Python on its own, with p99 2 to 20 times lower
-([Performance, v5](../documentation/PERFORMANCE_V5.md)). It is **experimental**
-([ADR 0028](../documentation/adr/0028-rust-data-plane-prototype.md),
-[ADR 0030](../documentation/adr/0030-shipping-the-data-plane.md)): what it serves, its settings and its headers may
-change in a minor release. It isn't in the PyPI package, and it isn't for a deployment that needs FIPS 140 - its
-cryptography isn't a validated module.
+([Performance, v5](../documentation/PERFORMANCE_V5.md)). It is **stable** since 0.58
+([ADR 0030](../documentation/adr/0030-shipping-the-data-plane.md)): its settings, the chart's values and
+`X-QAG-Served-By` are under the compatibility promise, and a call it serves is answered as Python would answer it.
+Which calls it serves may grow in a later release. It isn't in the PyPI package, and it isn't for a deployment that
+needs FIPS 140 - its cryptography isn't a validated module. Its limits are in
+[DEPLOYMENT.md](../documentation/DEPLOYMENT.md#a-rust-data-plane-in-front-of-q).
 
 ## What it serves, and what it leaves to Python
 
@@ -21310,7 +21714,7 @@ dataplane:
 
 ```bash
 helm upgrade --install qag oci://ghcr.io/anantharajuc/charts/queryapigate -f values.yaml
-kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.56.0: listening on 0.0.0.0:5000, ...
+kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.58.0: listening on 0.0.0.0:5000, ...
 ```
 
 Behind the chart's ingress it serves as above: the chart sets `QUERYAPIGATE_TRUST_PROXY=1`, and the data plane reads
@@ -21324,7 +21728,7 @@ plane on port 5000. Both need the same secret, settings and store.
 
 ```bash
 export QUERYAPIGATE_DATAPLANE_SECRET="$(openssl rand -hex 32)"   # at least 16 characters; the same for both
-IMAGE=ghcr.io/anantharajuc/queryapigate:0.56.0
+IMAGE=ghcr.io/anantharajuc/queryapigate:0.58.0
 docker run -d --name qag -p 5000:5000 -v qag-data:/data --env-file qag.env \
     -e QUERYAPIGATE_DATAPLANE_SECRET -e QUERYAPIGATE_BIND=127.0.0.1:5001 "$IMAGE"
 docker run -d --name qag-dataplane --network container:qag -v qag-data:/data --env-file qag.env \
@@ -22095,18 +22499,20 @@ Source: https://queryapigate.com/Guide.dc.html?g=69-move-a-spring-data-repositor
 
 # How to move a Spring Data repository onto saved queries
 
-**Time:** 20 minutes. **You'll end up with:** a JPA entity's table served as REST endpoints - its `findAll`, `findById`
-and `findBy...` methods as saved queries, generated from the table rather than written by hand, then checked for
-plans that would read the table whole.
+**Time:** 25 minutes. **You'll end up with:** a JPA entity's table served as REST endpoints - its `findAll`, `findById`
+and `findBy...` methods and its `@Query`s as saved queries, generated from the table and imported from the Java rather
+than written by hand, then checked for plans that would read the table whole.
 
-> **Experimental** - generated queries, list parameters and query plan checks are new and may change in any minor
-> release ([what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
+> **Experimental** - generated queries, Spring Data repository import, list parameters and query plan checks are new
+> and may change in any minor release ([what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
 
 Most of a repository is a table's list and its lookups by a key. The table already says what they are - its columns,
 its primary key and its indexes - so `queryapigate generate-queries` writes those queries for you, as a configuration
-file to read and change before you apply it. What it can't know (a custom `@Query`, a join, a method on a column with
-no index) you add to the same file by hand. The reference is
-[Generated queries](../documentation/API.md#generated-queries).
+file to read and change before you apply it. The rest is in the repository's source: the `findBy...` names Spring
+Data turns into SQL and the `@Query`s someone wrote. `queryapigate import-spring-repository` reads those from the
+`.java` files and writes them the same way, with a line for every method it left out and why. What neither can do (a
+join, a write) you add by hand. The references are [Generated queries](../documentation/API.md#generated-queries) and
+[Spring Data repositories, imported](../documentation/API.md#spring-data-repositories-imported).
 
 ## Step 1: a table the way JPA left it
 
@@ -22132,13 +22538,37 @@ CREATE TABLE asset (
 );
 ```
 
-The repository it backed:
+The entity and the repository it backed, in `Asset.java` and `AssetRepository.java` (imports left out here):
+
+```java
+@Entity
+public class Asset {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY) private Long id;
+    @Column(nullable = false, unique = true, length = 40) private String assetCode;
+    @Column(nullable = false) private Long ownerId;
+    @Enumerated(EnumType.STRING) private AssetStatus status;
+    private boolean isDeleted;
+    private LocalDateTime createdAt;
+    @JdbcTypeCode(SqlTypes.JSON) private Map<String, Object> details;
+}
+
+enum AssetStatus { ACTIVE, RETIRED }
+```
 
 ```java
 public interface AssetRepository extends JpaRepository<Asset, Long> {
     Optional<Asset> findByAssetCode(String assetCode);
     Page<Asset> findByOwnerIdAndIsDeleted(Long ownerId, boolean isDeleted, Pageable pageable);
     List<Asset> findByStatus(AssetStatus status);
+    List<Asset> findTop5ByOwnerIdOrderByCreatedAtDesc(Long ownerId);
+
+    @Query(value = "SELECT status, COUNT(*) AS assets FROM asset WHERE owner_id = :ownerId GROUP BY status",
+           nativeQuery = true)
+    List<Object[]> statusCountsForOwner(@Param("ownerId") Long ownerId);
+
+    @Modifying
+    @Query("update Asset a set a.isDeleted = true where a.id = :id")
+    int softDelete(@Param("id") Long id);
 }
 ```
 
@@ -22204,18 +22634,74 @@ What each repository method became:
 | `findById(id)` | `asset_by_id` | The primary key. `min: 0`: the column is unsigned. |
 | `findByAssetCode(code)` | `asset_by_asset_code` | A unique index: one row, so no cursor. `max_length: 40` from `VARCHAR(40)` - a longer value is a 400, not a query. |
 | `findByOwnerIdAndIsDeleted(...)` | `asset_by_owner_id_and_is_deleted` | One query per index, each of its columns a parameter typed from the column. Many rows: a cursor on the primary key. |
-| `findByStatus(status)` | (none) | `status` has no index: a lookup by it reads the whole table. See step 6. |
+| `findByStatus(status)` | (none) | `status` has no index: a lookup by it reads the whole table. Step 4 imports it; step 7 checks it. |
 
 A lookup is made only for an index - so each one reads the index, never the table. A decimal, date, timestamp or
 UUID parameter gets a `pattern` (a bad value is a 400, not a database error) and an `example`; an enum column's
 parameter gets its values as `enum`. An index on a column that can't be a parameter (JSON, binary) is left out, with a
 note at the top of the file saying so.
 
-## Step 4: change what the API shouldn't show, and add what JPA did by hand
+## Step 4: import the rest of the repository
 
-The file is yours to edit before anything is saved: take `details` out of a `SELECT` the entity never returned, drop
-a lookup nobody calls, rename one. Then add what generation can't know. `findAllById(ids)` is a list parameter - `IN
-(:ids)`, each id bound on its own:
+Generation stops at the table's keys. The other methods are in the Java: give the importer the repository and its
+entity - files, or a folder such as `src/main/java`, read for every `.java` file under it:
+
+```bash
+queryapigate import-spring-repository assets AssetRepository.java Asset.java --names camel --out imported.yaml
+```
+
+```
+Wrote the configuration to imported.yaml
+Skipped AssetRepository.softDelete: it writes (@Modifying, INSERT/UPDATE/DELETE): a saved query can write (how-to 10), but the importer makes reads only - write it by hand
+Note: The CRUD methods a repository inherits (findAll, findById, ...) are not imported: generate-queries makes each table's list and its lookups by key
+5 queries from 6 method(s) of 1 repository: 1 skipped, 0 with problems.
+```
+
+Nothing ran but a look at the catalogue: the importer read the Java, found the table and columns the entity maps to
+(`assetCode` is `asset_code`, as Spring Boot names it), checked them on the connection and typed each parameter from
+its column. The file starts with what became of each method, then the queries (one shown in full):
+
+```yaml
+# AssetRepository.findByAssetCode: asset_findByAssetCode
+# AssetRepository.findByOwnerIdAndIsDeleted: asset_findByOwnerIdAndIsDeleted
+#   note: Pageable/Sort: pages with ?page= and page_size, or the cursor; a Sort is not taken from the caller - the order is the method's
+# AssetRepository.findByStatus: asset_findByStatus
+# AssetRepository.findTop5ByOwnerIdOrderByCreatedAtDesc: asset_findTop5ByOwnerIdOrderByCreatedAtDesc
+# AssetRepository.statusCountsForOwner: asset_statusCountsForOwner
+# AssetRepository.softDelete: skipped - it writes (@Modifying, INSERT/UPDATE/DELETE): a saved query can write (how-to 10), but the importer makes reads only - write it by hand
+...
+- name: asset_findTop5ByOwnerIdOrderByCreatedAtDesc
+  connection_name: assets
+  description: AssetRepository.findTop5ByOwnerIdOrderByCreatedAtDesc
+  sql: SELECT `id`, `asset_code` AS `assetCode`, `owner_id` AS `ownerId`, `status`, `is_deleted` AS `isDeleted`, `created_at`
+    AS `createdAt`, `details` FROM `asset` WHERE `owner_id` = :ownerId ORDER BY `created_at` DESC LIMIT 5
+  parameters:
+    ownerId:
+      type: int
+      min: 0
+      description: asset.owner_id (bigint unsigned)
+  columns:
+    isDeleted: 'is_deleted BIT(1): a boolean, served as 1 or 0'
+```
+
+| Repository method | Imported as | How |
+|---|---|---|
+| `findByStatus(status)` | `asset_findByStatus` | A derived query: `WHERE status = :status`, the enum's values from the `ENUM` column, a cursor on the `@Id`. |
+| `findTop5ByOwnerIdOrderByCreatedAtDesc(ownerId)` | `asset_findTop5By...` | `Top5` is `LIMIT 5`, `OrderBy...Desc` the order. |
+| `statusCountsForOwner(ownerId)` | `asset_statusCountsForOwner` | A native `@Query`, as written. `:ownerId` is a parameter, typed from `owner_id`. |
+| `softDelete(id)` | (skipped) | A write. A saved query can write ([how-to 10](10-allow-a-saved-query-to-write-data.md)); the importer makes reads only. |
+
+`findByAssetCode` and `findByOwnerIdAndIsDeleted` are imported too: the same lookups generate-queries made from the
+indexes, under the method's name. Keep one of each - here the generated ones, so delete `asset_findByAssetCode` and
+`asset_findByOwnerIdAndIsDeleted` from `imported.yaml`. A JPQL `@Query` is translated when it reads one entity's
+fields (`SELECT a FROM Asset a WHERE a.status = :status ORDER BY a.createdAt`); a join, a function or SpEL is skipped
+with its reason, never guessed at.
+
+## Step 5: change what the API shouldn't show, and add what JPA did by hand
+
+The files are yours to edit before anything is saved: take `details` out of a `SELECT` the entity never returned, drop
+a lookup nobody calls, rename one. Then add what neither generation nor import makes. `findAllById(ids)` - a CRUD
+method, inherited - is a list parameter, `IN (:ids)`, each id bound on its own. In `asset.yaml`:
 
 ```yaml
 - name: asset_by_ids
@@ -22227,31 +22713,33 @@ a lookup nobody calls, rename one. Then add what generation can't know. `findAll
     ids: {type: list, items: int, max_items: 100}
 ```
 
-And `findByStatus`, written by hand since no index serves it:
-
-```yaml
-- name: asset_by_status
-  connection_name: assets
-  description: The assets in a status (findByStatus)
-  sql: SELECT `id`, `asset_code` AS `assetCode`, `status` FROM `asset` WHERE `status` = :status
-  parameters:
-    status: {type: str, enum: [ACTIVE, RETIRED]}
-```
-
-## Step 5: apply it
+## Step 6: apply it
 
 ```bash
 queryapigate config diff asset.yaml
 queryapigate config apply asset.yaml
+queryapigate config diff imported.yaml
+queryapigate config apply imported.yaml
 ```
 
 ```
-6 to create, 0 to change.
-Applied: the server matches the file (sha256 10c49ebb399b).
+5 to create, 0 to change.
+Applied: the server matches the file (sha256 c867e95dbd8b).
+...
+On the server but not in the file - applying leaves them alone:
+    queries[asset_by_asset_code]
+    queries[asset_by_id]
+    queries[asset_by_ids]
+    queries[asset_by_owner_id_and_is_deleted]
+    queries[asset_list]
+
+3 to create, 0 to change.
+Applied: the server matches the file (sha256 4e3ef73e7a98).
 ```
 
-The queries are published - `/q/<name>` serves them. Kept in git, the file is how they change from now on: edit,
-`config diff`, `config apply` ([configuration as code](../documentation/API.md#configuration-as-code)).
+The queries are published - `/q/<name>` serves them. Applying one file leaves what another made alone, so the two can
+stay apart. Kept in git, the files are how the queries change from now on: edit, `config diff`, `config apply`
+([configuration as code](../documentation/API.md#configuration-as-code)).
 
 ```bash
 curl "localhost:5000/q/asset_by_owner_id_and_is_deleted?ownerId=7&isDeleted=false&page_size=3" -H "X-API-Key: dev-key"
@@ -22274,6 +22762,22 @@ curl "localhost:5000/q/asset_by_id?id=-1" -H "X-API-Key: dev-key"
 {"error":"Invalid parameters: id must be at least 0","code":"param_invalid","errors":{"id":"must be at least 0"},"request_id":"1543ab91f655"}
 ```
 
+The imported ones answer the same way:
+
+```bash
+curl "localhost:5000/q/asset_findTop5ByOwnerIdOrderByCreatedAtDesc?ownerId=7" -H "X-API-Key: dev-key"
+curl "localhost:5000/q/asset_findByStatus?status=LOST" -H "X-API-Key: dev-key"
+```
+
+```json
+[{"id":457,"assetCode":"A-00457","ownerId":7,"status":"ACTIVE","isDeleted":0,"createdAt":"2026-01-20 10:00:00","details":null},
+ {"id":407,"assetCode":"A-00407","ownerId":7,"status":"ACTIVE","isDeleted":0,"createdAt":"2026-01-18 08:00:00","details":null},
+ {"id":357,"assetCode":"A-00357","ownerId":7,"status":"ACTIVE","isDeleted":0,"createdAt":"2026-01-16 06:00:00","details":null},
+ {"id":307,"assetCode":"A-00307","ownerId":7,"status":"ACTIVE","isDeleted":0,"createdAt":"2026-01-14 04:00:00","details":null},
+ {"id":257,"assetCode":"A-00257","ownerId":7,"status":"ACTIVE","isDeleted":0,"createdAt":"2026-01-12 02:00:00","details":null}]
+{"error":"Invalid parameters: status must be one of: ACTIVE, RETIRED","code":"param_invalid","errors":{"status":"must be one of: ACTIVE, RETIRED"},"request_id":"64afa7cbb699"}
+```
+
 **Booleans are `1` and `0`.** MySQL has no boolean type: a `BIT(1)` or `TINYINT(1)` comes back as a number, which is
 what the column's description says in `/openapi.json`. A client that read `true`/`false` from the entity reads
 `isDeleted != 0` - or keeps a boolean in its own model and maps it there. A boolean *parameter* takes `true`/`false`
@@ -22281,9 +22785,10 @@ what the column's description says in `/openapi.json`. A client that read `true`
 
 **Paging.** `asset_list` and the many-row lookups answer `X-Next-Cursor` while more rows follow - send it back as
 `?cursor=` for the next page ([Cursor pagination](../documentation/API.md#cursor-pagination)). `Pageable`'s
-`?page=` still works, as an `OFFSET`.
+`?page=` still works, as an `OFFSET`. The order is the method's: a caller can't send another, as a `Sort` argument
+could.
 
-## Step 6: check the plans before anyone calls them
+## Step 7: check the plans before anyone calls them
 
 ```bash
 queryapigate check-plans
@@ -22294,20 +22799,22 @@ asset_by_asset_code v1: no findings
 asset_by_id v1: no findings
 asset_by_ids v1: no findings
 asset_by_owner_id_and_is_deleted v1: no findings
-asset_by_status v1: no findings
+asset_findByStatus v1: no findings
+asset_findTop5ByOwnerIdOrderByCreatedAtDesc v1: no findings
 asset_list v1: no findings
-6 checked, 0 with findings, 0 failed.
+asset_statusCountsForOwner v1: no findings
+8 checked, 0 with findings, 0 failed.
 ```
 
-The generated ones are clean by construction. `asset_by_status` is clean only because the table is small: a table
+The generated ones are clean by construction. `asset_findByStatus` is clean only because the table is small: a table
 counts as big from 10,000 rows. With the threshold lowered to what the table holds:
 
 ```bash
-queryapigate check-plans asset_by_status --rows 100
+queryapigate check-plans asset_findByStatus --rows 100
 ```
 
 ```
-asset_by_status v1: 1 finding(s)
+asset_findByStatus v1: 1 finding(s)
   full_scan: reads asset whole (about 500 rows) - an index on what it filters by would let it read only those
 1 checked, 1 with findings, 0 failed.
 ```
@@ -22316,18 +22823,220 @@ On a production copy that's the query that holds a connection for seconds. Add t
 idx_status ON asset (status)`), or page it. In CI, `queryapigate check-plans --fail-on-findings` fails the build
 when a query's plan reads a big table whole ([Query plan checks](../documentation/API.md#query-plan-checks)).
 
-## What isn't generated
+## What isn't generated or imported
 
-- **Joins, projections, custom `@Query`s and Specifications** - write the SQL, in the same file. Each is one saved
-  query; check its plan.
-- **Methods on columns with no index** (`findByStatus`): on purpose - generate only what reads an index. Add the
-  index, then generate again.
-- **Writes** (`save`, `delete`) - a saved query can write ([how-to 10](10-allow-a-saved-query-to-write-data.md)), but
-  none is generated.
+- **Joins** - a `findBy` through an association (`findByOwnerName`), a JPQL `JOIN`, a projection of two entities:
+  write the SQL, in the same file. Each is one saved query; check its plan.
+- **What runs as Java** - SpEL (`#{...}`), a default method, a custom implementation, Specifications and Querydsl:
+  the importer reports each one it finds and why it left it.
+- **Writes** (`save`, `delete`, `@Modifying`, `deleteBy`) - a saved query can write
+  ([how-to 10](10-allow-a-saved-query-to-write-data.md)), but none is generated or imported.
 - **Relationships** (`@OneToMany`): the child table's lookup by its foreign key is generated if the key is indexed
   (MySQL indexes every foreign key); the nesting is the client's.
 
 Clean up: `docker rm -fv assets-db`.
+
+
+# Guide 70: Run a slow query as a job, and have your backend told when it's done
+Source: https://queryapigate.com/Guide.dc.html?g=70-run-a-slow-query-as-a-job
+
+# How to run a slow query as a job, and have your backend told when it's done
+
+**Time:** 20 minutes, with Docker and Python 3. **You'll end up with:** a month-end report that takes longer than a
+request should, called as an API anyway - the call answers at once with a job, the report runs in the background, and
+your backend gets a signed POST when it's ready and fetches the CSV.
+
+> **Experimental** - async jobs and webhooks are new and may change in any minor release
+> ([ADR 0035](../documentation/adr/0035-async-jobs-and-webhooks.md),
+> [what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
+
+How it works: the app sends the call it already makes, `POST /q/month_end_report`, with one more header -
+`Prefer: respond-async`. Everything a normal call checks is checked at once - the key's grants, the parameters, rate
+limits - and the answer is `202 Accepted` with a job to poll. The query runs on a background thread as the same key,
+through the same masks and limits. When it ends, a `job.finished` event is written, and a webhook POSTs it to your
+backend, signed per [Standard Webhooks](https://www.standardwebhooks.com). The full reference is
+[Async jobs](../documentation/API.md#async-jobs) and [Webhooks](../documentation/API.md#webhooks).
+
+## Step 1: A database with a slow report
+
+A test PostgreSQL with a year of orders; the report sleeps a few seconds so the wait is easy to see:
+
+```bash
+docker run -d --name report-db -p 5434:5432 -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=shop postgres:16
+sleep 5
+docker exec -i report-db psql -U postgres -d shop <<'SQL'
+CREATE TABLE orders (id serial PRIMARY KEY, placed_at timestamptz NOT NULL, region text NOT NULL, total numeric(10, 2));
+INSERT INTO orders (placed_at, region, total)
+SELECT timestamptz '2026-01-01' + (random() * 334) * interval '1 day',
+       (ARRAY['north', 'south', 'east', 'west'])[1 + (i % 4)], round((random() * 200)::numeric, 2)
+FROM generate_series(1, 50000) AS i;
+SQL
+```
+
+## Step 2: QueryAPIGate, with jobs and webhooks on
+
+```bash
+export QUERYAPIGATE_HOME=~/report-demo QUERYAPIGATE_API_KEY=admin-secret
+export QUERYAPIGATE_JOBS=1 QUERYAPIGATE_WEBHOOKS=1 QUERYAPIGATE_WEBHOOK_ALLOW_HTTP=1
+queryapigate serve
+```
+
+`QUERYAPIGATE_WEBHOOK_ALLOW_HTTP=1` lets a webhook point at `http://localhost`, for this guide only; in production a
+webhook must be `https://` to a public address. The log says `Experimental: Async jobs ...` and
+`Experimental: Webhooks ...` at startup.
+
+## Step 3: The report, and a key for the app
+
+In another terminal:
+
+```bash
+curl -s -X POST localhost:5000/api/v1/connections -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
+    -d '{"name": "shop", "db": "postgres", "host": "127.0.0.1", "port": 5434, "user": "postgres",
+         "password": "pw", "database": "shop"}'
+curl -s -X POST localhost:5000/api/v1/queries -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
+    -d '{"name": "month_end_report", "description": "Orders and revenue by region for one month",
+         "connection_name": "shop", "publish": true,
+         "sql": "SELECT region, count(*) AS orders, sum(total) AS revenue FROM orders CROSS JOIN (SELECT pg_sleep(8)) AS slow WHERE to_char(placed_at, '\''YYYY-MM'\'') = :month GROUP BY region ORDER BY region",
+         "parameters": {"month": {"type": "str", "pattern": "^[0-9]{4}-[0-9]{2}$"}}}'
+curl -s -X POST localhost:5000/api/v1/api-keys -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
+    -d '{"name": "reports-app", "connections": [], "queries": ["month_end_report"]}'
+```
+
+Keep the `secret` from the last response: it's the app's key. `pg_sleep(8)`, run once, stands in for a report that
+takes minutes; nothing about the query is specific to jobs - a key that may call `/q/month_end_report` may call it as a job.
+
+## Step 4: A receiver for the webhook
+
+Your backend's endpoint. This one, in Python's standard library, checks the signature and fetches the result; a real
+one can use a [Standard Webhooks library](https://github.com/standard-webhooks/standard-webhooks/tree/main/libraries)
+for the check. Save it as `receiver.py`:
+
+```python
+import base64, hashlib, hmac, json, os, time, urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+SECRET = base64.b64decode(os.environ['WEBHOOK_SECRET'].removeprefix('whsec_'))
+APP_KEY = os.environ['APP_KEY']
+
+
+class Receiver(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        msg_id, stamp = self.headers['webhook-id'], self.headers['webhook-timestamp']
+        expected = base64.b64encode(hmac.new(SECRET, f'{msg_id}.{stamp}.'.encode() + body, hashlib.sha256).digest())
+        given = [sig.split(',', 1)[1].encode() for sig in self.headers['webhook-signature'].split()]
+        if abs(time.time() - int(stamp)) > 300 or not any(hmac.compare_digest(expected, s) for s in given):
+            self.send_response(401)
+            self.end_headers()
+            return
+        self.send_response(204)
+        self.end_headers()
+        event = json.loads(body)
+        print(event['type'], json.dumps(event['data']), flush=True)
+        data = event['data']
+        if event['type'] == 'job.finished' and data['status'] == 'succeeded':
+            req = urllib.request.Request(f"http://localhost:5000{data['result_url']}", headers={'X-API-Key': APP_KEY})
+            with urllib.request.urlopen(req) as answer:
+                print(answer.read().decode(), end='', flush=True)
+
+
+HTTPServer(('127.0.0.1', 8765), Receiver).serve_forever()
+```
+
+It answers `204` before it does the work: a webhook gets 10 seconds to be acknowledged, and a backend's real work
+belongs on its own queue. A repeated `webhook-id` is the same event again - delivery is at least once, so a real
+receiver keeps the ids it has handled.
+
+## Step 5: The webhook
+
+```bash
+curl -s -X POST localhost:5000/api/v1/webhooks -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
+    -d '{"name": "reports", "url": "http://localhost:8765/", "types": ["job.finished"],
+         "filters": {"query": "month_end_report"}}'
+```
+
+```json
+{"name": "reports", "url": "http://localhost:8765/", "types": ["job.finished"], "filters": {"query": "month_end_report"},
+ "active": true, "secret": "whsec_...", "delivery": {"delivered": 0, "dropped": 0, "failing": false, ...}, ...}
+```
+
+**The secret is shown only this once.** Start the receiver with it and the app's key:
+
+```bash
+WEBHOOK_SECRET='whsec_...' APP_KEY='<the app key>' python3 receiver.py
+```
+
+Then check the two can talk: `POST /api/v1/webhooks/reports/test` sends a `webhook.test` event at once and answers
+with the status it got.
+
+```bash
+curl -s -X POST localhost:5000/api/v1/webhooks/reports/test -H 'X-API-Key: admin-secret'
+```
+
+```json
+{"status": 204, "error": null, "delivered": true}
+```
+
+## Step 6: Call the report as a job
+
+```bash
+curl -si -X POST localhost:5000/q/month_end_report -H 'X-API-Key: <the app key>' -H 'Prefer: respond-async' \
+    -H 'Content-Type: application/json' -d '{"params": {"month": "2026-11"}, "format": "csv"}'
+```
+
+```http
+HTTP/1.1 202 ACCEPTED
+Location: /api/v1/jobs/job_5d0c...
+Preference-Applied: respond-async
+Retry-After: 2
+
+{"id": "job_5d0c...", "status": "queued", "query": "month_end_report", "kind": "saved", "format": "csv", ...}
+```
+
+The answer is at once. A call that would be refused is refused here, not later - try `"month": "November"` and you get
+the same `400` the synchronous call gives. About eight seconds later the receiver prints:
+
+```
+job.finished {"type": "job.finished", "source": "job", "occurred_at": "...", "kind": "saved", "query": "month_end_report", "version": 1, "connection_name": "shop", "job": "job_5d0c...", "status": "succeeded", "rows": 4, "result_url": "/api/v1/jobs/job_5d0c.../result"}
+region,orders,revenue
+east,1110,113630.43
+north,1078,112566.80
+south,1096,108913.27
+west,1134,114053.41
+```
+
+An app that has no backend to receive a webhook polls instead: `GET /api/v1/jobs/<id>` with its key, every
+`Retry-After` seconds, until `status` is `succeeded` (`result_url` is then set) or `failed` (with an `error` and its
+`code`). Or it holds the event stream open: `GET /events?type=job.finished` with its key hears its own jobs end.
+
+## Going to production
+
+- **Set `QUERYAPIGATE_ENCRYPTION_KEY`**, so webhook secrets are stored encrypted, as connection passwords are.
+- **A webhook must be `https://` to a public address.** A name that resolves to a private, loopback or link-local
+  address is refused, every time it's resolved, and the connection goes to the address checked. A receiver inside
+  your network is listed in `QUERYAPIGATE_WEBHOOK_ALLOWED_HOSTS`; behind an egress proxy, `HTTPS_PROXY` is honoured.
+- **Rotate the secret** with `POST /api/v1/webhooks/reports/rotate`: both secrets sign for a day (`grace_minutes`), so
+  the receiver can move to the new one at any point in it.
+- **A receiver that's down** gets each event again after 10 s, 1 min, 10 min, 1 h, then every 6 h, in order; after 24
+  hours without an acknowledgement the webhook is `failing` and raises the `webhook_failing` alert. Its state is on
+  `GET /api/v1/webhooks/reports` (`delivery`).
+- **Size the job workers.** Each `queryapigate serve` runs `QUERYAPIGATE_JOB_WORKERS` jobs at a time (default 2), off
+  the request threads; a caller may have `QUERYAPIGATE_JOB_MAX_QUEUED` (10) waiting. A job's time limit is
+  `QUERYAPIGATE_JOB_TIMEOUT` (an hour), and its result is kept `QUERYAPIGATE_JOB_RETENTION_HOURS` (24), up to 64 MiB
+  gzipped - larger, deliver it with an [export](../documentation/API.md#exports-to-object-storage).
+- **Watch it** on `/metrics`: `queryapigate_jobs{status="queued"}` and `queryapigate_jobs_oldest_queued_seconds` say
+  the workers can't keep up.
+
+## Clean up
+
+```bash
+docker rm -fv report-db
+rm -rf ~/report-demo
+```
+
+*Verified on 2026-12-05 with PostgreSQL 16 and Python 3.12 for the receiver: the `202` at once, the bad month refused
+before any job, the `webhook.test` delivered, and the `job.finished` POST a second after the 8-second report ended,
+its signature checked and its CSV fetched with the app's key.*
 
 
 # Pushed when the data changes

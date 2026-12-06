@@ -776,6 +776,14 @@
   "url": "Guide.dc.html?g=69-move-a-spring-data-repository"
  },
  {
+  "key": "g=70-run-a-slow-query-as-a-job",
+  "title": "Guide 70: Run a slow query as a job, and have your backend told when it's done",
+  "kind": "how-to",
+  "cat": "Events & exports",
+  "md": "how-to/70-run-a-slow-query-as-a-job.md",
+  "url": "Guide.dc.html?g=70-run-a-slow-query-as-a-job"
+ },
+ {
   "key": "p=pushed-when-the-data-changes",
   "title": "Pushed when the data changes",
   "kind": "blog",

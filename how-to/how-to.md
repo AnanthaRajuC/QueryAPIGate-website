@@ -39,8 +39,8 @@ guide covers one scenario end to end, and every command and response in it was r
 68. [**Generate a typed client from your saved queries**](68-generate-a-typed-client.md) - typed result columns
     (experimental): each query's rows as TypeScript types, from your own `/openapi.json`.
 69. [**Move a Spring Data repository onto saved queries**](69-move-a-spring-data-repository.md) (experimental) - a
-    table's list and lookups by each index generated as a configuration file, list parameters for `findAllById`, and
-    plans checked before anyone calls them.
+    table's list and lookups by each index generated as a configuration file, the `findBy...` methods and `@Query`s
+    imported from the Java source, list parameters for `findAllById`, and plans checked before anyone calls them.
 
 ## Security and access control
 
@@ -111,6 +111,8 @@ guide covers one scenario end to end, and every command and response in it was r
 67. [**Push a query's new result to your app when the data changes**](67-push-new-results-when-the-data-changes.md) -
     live queries (experimental): a saved query's result pushed again when its rows change, even straight in
     PostgreSQL, through Debezium.
+70. [**Run a slow query as a job, and have your backend told when it's done**](70-run-a-slow-query-as-a-job.md) -
+    async jobs and webhooks (experimental): `Prefer: respond-async`, a `202` to poll, and a signed POST when it ends.
 
 ## Exporting and scheduling
 
@@ -139,8 +141,8 @@ guide covers one scenario end to end, and every command and response in it was r
 37. [**Diagnose and tune the connection pool**](37-tune-the-connection-pool.md) - measured, with symptoms and fixes.
 63. [**Tune a deployment for throughput**](63-tune-a-deployment-for-throughput.md) - threads, CPU per container,
     logging, the metadata cache, the event log's disk, and how many containers - each from a measurement.
-64. [**Try the Rust data plane in front of `/q/`**](64-try-the-rust-data-plane.md) (experimental) - turn it on in the
-    Helm chart or with Docker, Python behind it, and see which calls it serves.
+64. [**Try the Rust data plane in front of `/q/`**](64-try-the-rust-data-plane.md) - turn it on in the Helm
+    chart or with Docker, Python behind it, and see which calls it serves.
 65. [**Keep run history and the event log in ClickHouse**](65-keep-runs-in-clickhouse.md) - a run store
     for the data plane's rates: the users, the setting, and what changes.
 38. [**Allow a browser-based frontend to call the API directly**](38-allow-a-browser-frontend-cors.md) - CORS, and

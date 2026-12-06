@@ -129,7 +129,7 @@ write connections, destinations, roles, saved queries, API keys, descriptions an
 
 | Argument | Meaning |
 |---|---|
-| `--kinds` `KINDS` | only these, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports) |
+| `--kinds` `KINDS` | only these, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports, webhooks) |
 | `--examples` | include the bundled examples too |
 | `--out` `OUT` | write to this file instead of stdout |
 | `--server` `URL` | a running server's base URL, instead of this home's store - the key in QAG_API_KEY (an owner's) |
@@ -166,7 +166,7 @@ copy saved queries from one running server to another - development to staging t
 |---|---|
 | `--from` `URL` | the server to copy from - its key in QAG_FROM_API_KEY (or QAG_API_KEY) (required) |
 | `--to` `URL` | the server to copy to - an owner's key in QAG_TO_API_KEY (or QAG_API_KEY) (required) |
-| `--kinds` `KINDS` | what to copy, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports; default: queries,descriptions - connections, keys and roles differ by environment) (default `queries,descriptions`) |
+| `--kinds` `KINDS` | what to copy, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports, webhooks; default: queries,descriptions - connections, keys and roles differ by environment) (default `queries,descriptions`) |
 | `--prune` | also delete, on --to, what a file put there and --from no longer has |
 | `--dry-run` | say what would change on --to; change nothing |
 | `--json` | the result as JSON, for a script |
@@ -297,6 +297,24 @@ experimental: generate tables' read queries - each one's list and its lookups by
 | `--prefix` `PREFIX` | before each query's name: asset_ gives asset_orders_list (default ``) |
 | `--collection` `COLLECTION` | the collection the queries go in |
 | `--schema` `SCHEMA` | the tables' schema (PostgreSQL) or database (MySQL), if not the connection's |
+| `--out` `OUT` | write to this file instead of stdout |
+| `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
+| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+
+### `queryapigate import-spring-repository`
+
+experimental: import Spring Data repositories' query methods - native and JPQL @Query, findBy... names - from Java source, as a configuration file for config diff and config apply, with every method that was not imported and why
+
+| Argument | Meaning |
+|---|---|
+| `connection` | the connection the queries run on |
+| `PATH` | Java files, or folders read for *.java: the repositories and their entities (several) |
+| `--names` `NAMES` | camel: each column under its field's name, as the entity's JSON had it (created_at AS "createdAt") (one of `column`, `camel`; default `column`) |
+| `--naming` `NAMING` | how fields and entities become columns and tables where @Column and @Table don't say: spring is Spring Boot's default (assetCode is asset_code); standard is as written (one of `spring`, `standard`; default `spring`) |
+| `--prefix` `PREFIX` | before each query's name: app_ gives app_asset_findByAssetCode (default ``) |
+| `--collection` `COLLECTION` | the collection the queries go in |
+| `--schema` `SCHEMA` | the tables' schema (PostgreSQL) or database (MySQL), where @Table doesn't name one |
+| `--no-check` | don't look the tables and columns up on the connection - the Java alone |
 | `--out` `OUT` | write to this file instead of stdout |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
 | `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
