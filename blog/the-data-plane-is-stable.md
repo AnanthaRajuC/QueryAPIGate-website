@@ -81,9 +81,12 @@ lists them, so nobody finds them in production:
 
 On the calls it serves, it measured 3.2-9.4x the calls a second per gateway core, with p99 lower in every cell
 ([Performance, v5](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/documentation/PERFORMANCE_V5.md)). A key
-with a rate limit is served 4.4x as fast as by Python alone. A saved query with a `cache_ttl` answered its hits at
-26,867 calls a second, against 873 on Python alone. Every one of those runs is in history, the event log and
-`/metrics`.
+with a rate limit made 4.4x the calls a second per gateway core that it makes on Python alone. In a quicker test on a
+laptop, a saved query with a `cache_ttl` answered its hits at 26,867 calls a second, against 873 on Python alone.
+
+Every run it serves is reported to Python for history, the event log and `/metrics`. If they come faster than they can
+be recorded, the ones that don't fit are counted in `/metrics` as dropped. A cache hit isn't a run, here or in Python:
+it's counted in `/metrics` and leaves no history.
 
 ## Upgrading
 

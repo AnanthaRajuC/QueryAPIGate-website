@@ -957,11 +957,11 @@
   "p=the-data-plane-is-stable": {
    "file": "pdf/blog/the-data-plane-is-stable.pdf",
    "source": "blog/the-data-plane-is-stable.md",
-   "sha256": "8fde9970f1043c2428ef0fa862ce69ca6585322b98046d14f7b29e2ed20cdc6c",
+   "sha256": "cb02d39adc763ded5be6080fdf74c9d1263b4f36fb7bb53da0ac7d800d76adee",
    "design": "2e8427b1ec1f92a1fa1b9d9aaa85392d841c3320bccfcb3c9e013867852496b1",
-   "built": "2026-12-06",
+   "built": "2026-12-07",
    "pages": 3,
-   "bytes": 269218
+   "bytes": 282150
   },
   "p=what-a-governed-call-costs": {
    "file": "pdf/blog/what-a-governed-call-costs.pdf",
