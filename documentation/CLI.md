@@ -129,9 +129,10 @@ write connections, destinations, roles, saved queries, API keys, descriptions an
 
 | Argument | Meaning |
 |---|---|
-| `--kinds` `KINDS` | only these, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports) |
+| `--kinds` `KINDS` | only these, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports, webhooks) |
 | `--examples` | include the bundled examples too |
 | `--out` `OUT` | write to this file instead of stdout |
+| `--server` `URL` | a running server's base URL, instead of this home's store - the key in QAG_API_KEY (an owner's) |
 | `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 #### `queryapigate config diff`
@@ -156,6 +157,20 @@ make the server match FILE, all or nothing - every change through the same rules
 | `--dry-run` | say what would change; change nothing |
 | `--json` | the result as JSON, for a script |
 | `--server` `URL` | a running server's base URL, instead of this home's store - the key in QAG_API_KEY (an owner's) |
+
+#### `queryapigate config promote`
+
+copy saved queries from one running server to another - development to staging to production: export from --from, apply to --to, every change audited there
+
+| Argument | Meaning |
+|---|---|
+| `--from` `URL` | the server to copy from - its key in QAG_FROM_API_KEY (or QAG_API_KEY) (required) |
+| `--to` `URL` | the server to copy to - an owner's key in QAG_TO_API_KEY (or QAG_API_KEY) (required) |
+| `--kinds` `KINDS` | what to copy, comma-separated (of: connections, destinations, queries, roles, api_keys, descriptions, exports, webhooks; default: queries,descriptions - connections, keys and roles differ by environment) (default `queries,descriptions`) |
+| `--prune` | also delete, on --to, what a file put there and --from no longer has |
+| `--dry-run` | say what would change on --to; change nothing |
+| `--json` | the result as JSON, for a script |
+| `--workspace` `NAME` | experimental, with workspaces: the workspace to copy (default: default) |
 
 #### `queryapigate config new-key`
 
@@ -258,6 +273,64 @@ delete every run by CALLER, its events and its usage counts - a person's data, o
 |---|---|
 | `caller` | a key name, or jwt:<subject> for a signed-in person |
 | `--dry-run` | say how much would go; delete nothing |
+
+### `queryapigate describe`
+
+describe published saved queries' result columns and their types (ADR 0034) - those not described yet, the ones named, or every one with --all
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | saved queries to describe (optional; several) |
+| `--all` | describe every published query again |
+| `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
+| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+
+### `queryapigate generate-queries`
+
+experimental: generate tables' read queries - each one's list and its lookups by each index, columns named and parameters typed - as a configuration file for config diff and config apply
+
+| Argument | Meaning |
+|---|---|
+| `connection` | the connection the tables are on |
+| `TABLE` | the tables (one or more) (several) |
+| `--names` `NAMES` | camel: columns and parameters under their camelCase names, as a JPA entity had them (created_at AS "createdAt") (one of `column`, `camel`; default `column`) |
+| `--prefix` `PREFIX` | before each query's name: asset_ gives asset_orders_list (default ``) |
+| `--collection` `COLLECTION` | the collection the queries go in |
+| `--schema` `SCHEMA` | the tables' schema (PostgreSQL) or database (MySQL), if not the connection's |
+| `--out` `OUT` | write to this file instead of stdout |
+| `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
+| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+
+### `queryapigate import-spring-repository`
+
+experimental: import Spring Data repositories' query methods - native and JPQL @Query, findBy... names - from Java source, as a configuration file for config diff and config apply, with every method that was not imported and why
+
+| Argument | Meaning |
+|---|---|
+| `connection` | the connection the queries run on |
+| `PATH` | Java files, or folders read for *.java: the repositories and their entities (several) |
+| `--names` `NAMES` | camel: each column under its field's name, as the entity's JSON had it (created_at AS "createdAt") (one of `column`, `camel`; default `column`) |
+| `--naming` `NAMING` | how fields and entities become columns and tables where @Column and @Table don't say: spring is Spring Boot's default (assetCode is asset_code); standard is as written (one of `spring`, `standard`; default `spring`) |
+| `--prefix` `PREFIX` | before each query's name: app_ gives app_asset_findByAssetCode (default ``) |
+| `--collection` `COLLECTION` | the collection the queries go in |
+| `--schema` `SCHEMA` | the tables' schema (PostgreSQL) or database (MySQL), where @Table doesn't name one |
+| `--no-check` | don't look the tables and columns up on the connection - the Java alone |
+| `--out` `OUT` | write to this file instead of stdout |
+| `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
+| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+
+### `queryapigate check-plans`
+
+experimental: EXPLAIN published saved queries (PostgreSQL, MySQL, MariaDB) and list where a plan reads or sorts a big table - nothing is run or saved
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | saved queries to check (else every published one) (optional; several) |
+| `--rows` `N` | a table at least this big is a finding (default `10000`) |
+| `--json` | the findings as JSON, for a script |
+| `--fail-on-findings` | exit 1 when any query has a finding - a gate for CI |
+| `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
+| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 ### `queryapigate runs`
 

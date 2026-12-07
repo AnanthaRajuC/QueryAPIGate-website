@@ -601,6 +601,33 @@ export const guides = [
   "time": "30 min",
   "timeMin": 30,
   "outcome": "An app's product screen that shows a price and stock, and updates within about a second when that row changes in PostgreSQL - changed by any application, not only through QueryAPIGate. No polling, and no change to the saved query the app already calls."
+ },
+ {
+  "num": "68",
+  "slug": "68-generate-a-typed-client",
+  "title": "Generate a typed client from your saved queries",
+  "cat": "Queries",
+  "time": "10 min",
+  "timeMin": 10,
+  "outcome": "TypeScript types for a saved query's rows, generated from your own server, so a column renamed in the query fails to compile in the application that reads it - not in production."
+ },
+ {
+  "num": "69",
+  "slug": "69-move-a-spring-data-repository",
+  "title": "Move a Spring Data repository onto saved queries",
+  "cat": "Queries",
+  "time": "25 min",
+  "timeMin": 25,
+  "outcome": "A JPA entity's table served as REST endpoints - its findAll, findById and findBy... methods and its @Querys as saved queries, generated from the table and imported from the Java rather than written by hand, then checked for plans that would read the table whole."
+ },
+ {
+  "num": "70",
+  "slug": "70-run-a-slow-query-as-a-job",
+  "title": "Run a slow query as a job, and have your backend told when it's done",
+  "cat": "Events & exports",
+  "time": "20 min",
+  "timeMin": 20,
+  "outcome": "A month-end report that takes longer than a request should, called as an API anyway - the call answers at once with a job, the report runs in the background, and your backend gets a signed POST when it's ready and fetches the CSV."
  }
 ];
 
@@ -784,6 +811,15 @@ export const docs = [
    topic and version are optional labels. summary is the card text. featured: true puts a post in the large card at the top
    (otherwise the newest is). href sends the card somewhere other than blog/<slug>.md, such as the changelog. */
 export const posts = [
+ {
+  "slug": "the-data-plane-is-stable",
+  "title": "The data plane is stable. Here is what that promises.",
+  "date": "2026-12-06",
+  "cat": "Release",
+  "topic": "Operations",
+  "version": "0.58",
+  "summary": "QueryAPIGate 0.58 makes the Rust data plane stable: its binary, settings, chart values and X-QAG-Served-By, and its rule that a call it serves is answered and recorded as Python would. Which calls it serves, and what passes between the two, are left out on purpose. The six terms it met, the ten review findings fixed in 0.57, and its limits."
+ },
  {
   "slug": "pushed-when-the-data-changes",
   "title": "Pushed when the data changes",

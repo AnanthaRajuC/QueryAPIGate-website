@@ -27,7 +27,8 @@ other dependency - read the [Changelog](../CHANGELOG.md) first, especially aroun
 (this project's pre-1.0 [equivalent of a major one](../CHANGELOG.md#versioning-and-compatibility)).
 
 The image already does the things a production container should: runs as a non-root user (`uid 1000`),
-ships a `HEALTHCHECK` against `/health`, and starts gunicorn with `--worker-class gthread` and one worker
+ships a `HEALTHCHECK` against `/health` (liveness; a load balancer should check readiness on `/ready` - see
+[Health and readiness](API.md#health-and-readiness)), and starts gunicorn with `--worker-class gthread` and one worker
 (see [Scaling out](#scaling-out) below) - none of that needs reconfiguring.
 
 The store lives in `/data`. A named volume (`-v queryapigate-data:/data`) works as it is; a folder on the host
@@ -427,6 +428,7 @@ on the PostgreSQL store with Redis. They roll one at a time, and a new pod must 
 | Other settings | `config`: any `QUERYAPIGATE_*` or `OTEL_*` variable from [Installation and setup](INSTALLATION_AND_SETUP.md). |
 | Refusals | `helm install` fails, before anything changes, on more than one pod on SQLite, more than one without Redis, PostgreSQL without a database URL, a secret setting in `config`, or a value not in `values.schema.json`. |
 | Routing | `ingress.*` sends `/events` to the events server (`events.enabled`) and the rest to the API pods, and sets `QUERYAPIGATE_TRUST_PROXY=1`. `mcp.enabled` runs the MCP server; `mcp.ingress.host` gives it its own host. The default annotations are ingress-nginx's no-buffering for `/events`; replace them for another controller. |
+| Probes | Readiness on `/ready` - the metadata store answers, so a pod whose store is unreachable leaves the Service until it's back - and liveness on `/health` (the process answers). The MCP and events pods the same. See [Health and readiness](API.md#health-and-readiness). |
 | Pod security | Non-root (UID 1000), a read-only root filesystem, every capability dropped, the RuntimeDefault seccomp profile, no service account token. The server writes only to `/data` and `/tmp`. |
 | Observability | `serviceMonitor.enabled` for the Prometheus Operator ([section 6](#6-observability)), sending the token `/metrics` needs: `metricsAuth` makes one in a Secret of the chart's own, kept across upgrades - or name yours, `metricsAuth.existingSecret`, where the chart is rendered without the cluster (`helm template`, Argo CD). Tracing through `config` (`OTEL_EXPORTER_OTLP_ENDPOINT`). |
 | Network | `networkPolicy.enabled`: in only from `networkPolicy.ingressFrom`, out only to `networkPolicy.egress` and DNS. List your databases, Redis and the SIEM there. |
@@ -449,10 +451,20 @@ Plain manifests of the PostgreSQL shape, kept in step with the chart by a test:
 
 ## A Rust data plane in front of /q/
 
-> **Experimental** - outside the compatibility promise ([what that means](../CHANGELOG.md#versioning-and-compatibility)):
-> decided go in 0.44 ([ADR 0028](adr/0028-rust-data-plane-prototype.md)) and shipped in the image and the chart
-> ([ADR 0030](adr/0030-shipping-the-data-plane.md)); what it serves, its settings and its headers may change before it
-> graduates.
+> **Stable** since 0.58, under the compatibility promise ([what that means](../CHANGELOG.md#versioning-and-compatibility)):
+> the `queryapigate-dataplane` binary in the image, its settings (`QUERYAPIGATE_DATAPLANE_*` and `QUERYAPIGATE_BIND`),
+> the Helm chart's `dataplane` values, `X-QAG-Served-By`, and its rule: a call it serves is answered as Python would
+> answer it, header for header, and recorded as Python records it
+> ([ADR 0030](adr/0030-shipping-the-data-plane.md)). Which calls it serves is not part of the promise: a later release
+> may serve more, and any call it forwards is answered by Python as before. What passes between it and Python - the
+> `X-QAG-` headers it adds, its plans, the `/internal/` routes - is private to one release. Settings and chart values
+> may still be added; none is removed or renamed except through the deprecation process. Limits: it serves reads of
+> saved queries on PostgreSQL, MySQL and MariaDB, with a scoped key in the `default` workspace, from the second call
+> with that key on, and forwards everything else to Python
+> ([which calls](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/64-try-the-rust-data-plane.md#what-it-serves-and-what-it-leaves-to-python));
+> with tracing on it serves nothing; it isn't in the PyPI package, and isn't for FIPS 140; without a run store, one
+> pod records about 17,000 of its runs a second; a data plane and a Python from different releases serve nothing
+> through it.
 
 A second process, `queryapigate-dataplane` in the image, can take the public port and serve saved-query reads itself,
 from plans the Python server gives it, forwarding everything else to Python unchanged. For the calls it serves it

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://queryapigate.com/API%20Checklist.dc.html</loc></url>
   <url><loc>https://queryapigate.com/About.dc.html</loc></url>
   <url><loc>https://queryapigate.com/Agent%20Checklist.dc.html</loc></url>
   <url><loc>https://queryapigate.com/Blog.dc.html</loc></url>
@@ -137,6 +138,10 @@
   <url><loc>https://queryapigate.com/Guide.dc.html?g=65-keep-runs-in-clickhouse</loc></url>
   <url><loc>https://queryapigate.com/Guide.dc.html?g=66-serve-a-lakehouse-through-trino</loc></url>
   <url><loc>https://queryapigate.com/Guide.dc.html?g=67-push-new-results-when-the-data-changes</loc></url>
+  <url><loc>https://queryapigate.com/Guide.dc.html?g=68-generate-a-typed-client</loc></url>
+  <url><loc>https://queryapigate.com/Guide.dc.html?g=69-move-a-spring-data-repository</loc></url>
+  <url><loc>https://queryapigate.com/Guide.dc.html?g=70-run-a-slow-query-as-a-job</loc></url>
+  <url><loc>https://queryapigate.com/Guide.dc.html?p=the-data-plane-is-stable</loc></url>
   <url><loc>https://queryapigate.com/Guide.dc.html?p=pushed-when-the-data-changes</loc></url>
   <url><loc>https://queryapigate.com/Guide.dc.html?p=the-30-percent-in-the-build</loc></url>
   <url><loc>https://queryapigate.com/Guide.dc.html?p=every-run-recorded</loc></url>

@@ -36,6 +36,14 @@ query named exactly as the tool is listed, else the first by name; one named for
 (kept for controls to come): a query that uses one is refused when it's saved (`400 invalid_body`). One saved before
 1.0 still runs; saving a new version of it needs the parameter renamed.
 
+**A query paged by its keyset** ([Cursor pagination](API.md#cursor-pagination)) takes a `cursor` argument: when more
+rows follow, its result has `next_cursor`, and calling it again with that as `cursor` - and the same arguments - gives
+the rows after. Its note says so, instead of asking for a filter.
+
+**A deprecated query** ([Deprecating and retiring a query](API.md#deprecating-and-retiring-a-query)) is listed with
+its description starting "Deprecated since ..." - naming its sunset and successor - so an agent choosing a tool reads
+it first. From its sunset it isn't listed, and a call answers `query_sunset`.
+
 Calling a tool (`tools/call`) runs the query through the exact same code path `GET /q/<name>` does: the same
 connection-grant check, parameter validation, `cache_ttl` caching, `execution_history` recording and audit
 trail. A run triggered over MCP shows up in the admin UI's History tab and the Home tab's live feed exactly
@@ -47,9 +55,11 @@ Every tool - a saved query, `list_tables`, or `execute_sql` - declares an `outpu
 successful call returns a matching `structuredContent` alongside the usual text content (the text is a
 serialized copy of the same object, kept for clients that don't read `structuredContent`). A row-returning
 tool (a saved query or `execute_sql`) always returns `{"rows": [...], "truncated": <bool>}`; `list_tables`
-returns `{"tables": [...], "truncated": <bool>}`. This is deliberately a generic envelope, not a per-column
-schema - a saved query's actual result columns are only known once it runs, not from its stored definition,
-so declaring real per-column types would need a new admin-authored field this version doesn't add.
+returns `{"tables": [...], "truncated": <bool>}`. A saved query's rows are typed, column by column, once the query is
+described ([typed result columns](API.md#typed-result-columns), experimental): `"amount": {"type": ["number", "null"],
+"description": "Net revenue in EUR"}` - each column's type beside its description, and the caller's masking applied (a
+hashed column is a string, a dropped one isn't there). Until it's described, and for `execute_sql`, a row is a generic
+object.
 
 **Breaking, if you already have an MCP integration**: before this, a row-returning tool's text content was
 a bare JSON array of rows with an ad-hoc `"(truncated to N rows)"` suffix string when capped. It is now
@@ -91,8 +101,8 @@ queryapigate mcp
 
 It listens on its own port (`QUERYAPIGATE_MCP_PORT`, default `5001`) - separate from `queryapigate serve`'s
 port, so both can run side by side against the same `QUERYAPIGATE_HOME`. The MCP endpoint is
-`http://<host>:<port>/mcp`, speaking Streamable HTTP; `/metrics` and `/health` on the same port report on this
-process.
+`http://<host>:<port>/mcp`, speaking Streamable HTTP; `/metrics`, `/health` and `/ready` (its metadata store answers -
+[Health and readiness](API.md#health-and-readiness)) on the same port report on this process.
 
 It's a **separate process** from the REST server, not a mode of it: MCP's HTTP transport is
 [ASGI](https://asgi.readthedocs.io/)-native, while QueryAPIGate's REST API is WSGI (Flask on gunicorn). What
@@ -181,7 +191,8 @@ What an agent is told the data means:
 
 - **`list_tables`** carries each table's and column's `description`, the connection's `notes`, and `masked` on each
   column the caller gets masked.
-- **A saved-query tool's output schema** describes its result columns, from the query's `columns`.
+- **A saved-query tool's output schema** describes its result columns, from the query's `columns` - typed, once the
+  query is described (ADR 0034).
 - **The data dictionary** is an MCP resource per connection the caller may use -
   `queryapigate://connections/<name>/dictionary`, Markdown: the notes, then every table it can reach, each column
   with its type, its description and whether it's masked for this caller. `resources/list` lists them;

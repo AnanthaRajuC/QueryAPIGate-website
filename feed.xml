@@ -5,8 +5,16 @@
   <link href="https://queryapigate.com/Blog.dc.html"/>
   <link rel="self" href="https://queryapigate.com/feed.xml"/>
   <id>https://anantharajuc.github.io/QueryAPIGate-website/Blog.dc.html</id>
-  <updated>2026-11-17T12:00:00Z</updated>
+  <updated>2026-12-06T12:00:00Z</updated>
   <author><name>QueryAPIGate</name></author>
+  <entry>
+    <title>The data plane is stable. Here is what that promises.</title>
+    <link href="https://queryapigate.com/Guide.dc.html?p=the-data-plane-is-stable"/>
+    <id>https://anantharajuc.github.io/QueryAPIGate-website/Guide.dc.html?p=the-data-plane-is-stable</id>
+    <updated>2026-12-06T12:00:00Z</updated>
+    <category term="Release"/>
+    <summary>QueryAPIGate 0.58 makes the Rust data plane stable: its binary, settings, chart values and X-QAG-Served-By, and its rule that a call it serves is answered and recorded as Python would. Which calls it serves, and what passes between the two, are left out on purpose. The six terms it met, the ten review findings fixed in 0.57, and its limits.</summary>
+  </entry>
   <entry>
     <title>Pushed when the data changes</title>
     <link href="https://queryapigate.com/Guide.dc.html?p=pushed-when-the-data-changes"/>

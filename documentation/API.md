@@ -31,6 +31,7 @@ These apply to every endpoint that returns rows.
 | `format` | `json` | `json`, `ndjson`, `csv`, `tsv`, `xml`, `yaml`, `xlsx` or `parquet`. For the POST endpoints it may also be given in the JSON body. |
 | `page` | `1` | 1-based page number. |
 | `page_size` | `10` | Rows per page, at most `QUERYAPIGATE_MAX_PAGE_SIZE` (default 1000). |
+| `cursor` | - | A saved query with a `keyset`: the page after the one whose `X-Next-Cursor` this is - see [Cursor pagination](#cursor-pagination). Not with `page`. |
 | `timeout` | server limit | Seconds the query may run before it is cancelled with a 504. It can lower the server limit (`QUERYAPIGATE_QUERY_TIMEOUT`, default 30; `0` disables it) but never raise it. For the POST endpoints it may also be given in the JSON body. |
 
 Paging happens *within* the statement's own row window. A query that ends in `LIMIT 3` returns at most 3 rows
@@ -240,6 +241,72 @@ be removed in 2.0.0 - send `params`:
   (`QUERYAPIGATE_HISTORY_LIMIT`); how many are kept, and for how long, is configurable - see
   [Run history](#run-history).
 
+### Cursor pagination
+
+`?page=` is an `OFFSET`: page 1,000 makes the database read and skip 999 pages first, and a row added or removed
+between two calls shifts every page after it - a client paging through a feed sees a row twice, or never. A saved
+query that declares a **`keyset`** pages with a cursor instead:
+
+~~~json
+{"name": "orders_feed", "sql": "SELECT id, created_at, total FROM orders WHERE customer = :customer",
+ "keyset": ["created_at desc", "id"], "...": "..."}
+~~~
+
+- **`keyset`** is one to four of the query's result columns, unique together and never null, each written as in an
+  `ORDER BY` - a name or a `"quoted"` one, then `asc` (the default) or `desc`. A column the described result doesn't
+  have refuses the save; so does a parameter named `cursor`, or a statement that writes.
+- **Every page is in the keyset's order.** The statement runs as a subquery, filtered to the rows after the cursor and
+  ordered by the keyset: `SELECT * FROM (<sql>) qag_keyset WHERE (created_at < :a0) OR (created_at = :a0 AND id >
+  :a1) ORDER BY created_at DESC, id`. The cursor's values are bound as parameters, never written into the SQL. An
+  index on the keyset's columns serves it.
+- **Each page answers** `X-Next-Cursor` while more rows follow, and `Link: <...?cursor=...>; rel="next"` - the URL
+  of the next page, with the same arguments. `GET /q/orders_feed?customer=7&page_size=50&cursor=<X-Next-Cursor>`
+  is that page. With `page` as well it's `400 invalid_paging`; a cursor from another query, or from before its keyset
+  changed, is `400 invalid_cursor`.
+- **A cursor isn't signed** and needs no secret: it's the last row's keyset values, encoded, and all it can say is
+  where in the caller's own result to start.
+- **Masking:** no cursor is given when a keyset column is masked for the caller - it would carry the column's real
+  value - and one sent is `400 cursor_unavailable`: a cursor is a `WHERE` on its values, which could find out what
+  masking hides. `?page=` still pages it for them.
+- Cached pages keep their cursor; each cursor is a cache entry of its own. Over MCP, its tool takes `cursor` and
+  answers `next_cursor` ([MCP.md](MCP.md)).
+- **The data plane** serves a keyset query's pages itself - the same rows and headers, and cursors either one reads -
+  when its keyset's columns are integers or text and the caller has no masking. Measured on a million-row PostgreSQL
+  table: about 5,000 pages a second at 0.7 ms each, against about 600 through Python alone, and a cursor 900,000 rows
+  in costs what the first page does (offset page 9,000: 41 ms). A date, timestamp or decimal keyset is served by
+  Python.
+
+### Retrying a write: `Idempotency-Key`
+
+A client whose write timed out, or whose connection dropped, doesn't know whether it ran. Sent with an
+`Idempotency-Key` header, a write - a saved query's on `/q/`, or ad-hoc SQL on `/execute_sql` - runs once, however
+often it's retried:
+
+~~~bash
+curl -X POST -H 'X-API-Key: ...' -H 'Idempotency-Key: order-7f3a' -H 'Content-Type: application/json' \
+  -d '{"params": {"item": "pen"}}' https://api.example.com/q/add_order
+~~~
+
+| The same key again | Answer |
+|---|---|
+| with the same request, after it succeeded | the first answer, as it was - `Idempotent-Replayed: true`, nothing run |
+| with another request (another query, version, parameters, SQL or format) | `422 idempotency_key_reused` |
+| while the first is still running | `409 idempotency_in_progress`, `Retry-After: 1` |
+| after it failed - any 4xx or 5xx | runs it: only a write that succeeded is kept |
+| after a day | runs it: answers are kept 24 hours |
+
+- A key is 1 to 255 visible ASCII characters - a UUID is a good one - plain or as a quoted string; anything else is
+  `400 invalid_idempotency_key`. It's the caller's own: another key, or another signed-in user, with the same value
+  is a different key. It's kept hashed.
+- Only a write that succeeded is kept. One that failed changed nothing, so there's no second write to stop - and what
+  it failed on may be fixed by the retry: a database file that didn't exist yet, a grant since given.
+- A read ignores the header: running it again changes nothing. A write's answer larger than 1 MiB isn't kept - the
+  key still stops a second write, and a retry gets `409 idempotency_response_not_kept`.
+- A process that stops mid-write leaves its key taken until its lease ends - the query timeout and a minute - and then
+  another call may run it. Browsers may send the header (CORS allows it) and read `Idempotent-Replayed`.
+
+An AI agent's insert over MCP has its own `idempotency_key` argument ([MCP.md](MCP.md)).
+
 ### Drafts and publishing
 
 Every saved query has at most one **published** version: the one `/q/<name>` runs, and the one the catalog,
@@ -263,6 +330,31 @@ newest version, so nothing a caller sees changes.
 
 `POST /execute_sql_from_file` and `POST /execute_sql_with_parameters_from_file`, which ran a saved query named in
 the body, were deprecated in 0.14 and removed in 0.15 - use `/q/{name}`.
+
+### Deprecating and retiring a query
+
+Retire a saved query the way HTTP clients and code generators understand, not by deleting it one day:
+
+~~~bash
+curl -X PATCH -H 'X-API-Key: ...' -H 'Content-Type: application/json' \
+  -d '{"deprecated": true, "sunset": "2027-03-31", "successor": "films_v2"}' \
+  https://api.example.com/api/v1/queries/films/versions/3
+~~~
+
+| Field | Meaning | What callers see |
+|---|---|---|
+| `deprecated` | the date it was deprecated (`true`: today) | every answer: `Deprecation: @<unix seconds>` (RFC 9745). `/openapi.json`: its operations `deprecated: true`, so generated clients warn where it's called. MCP: its tool's description starts with it. `/catalog`: the three fields |
+| `sunset` | the date it stops answering; implies `deprecated` | until then, `Sunset: <date>` (RFC 8594); from 00:00 UTC that day, `410 query_sunset`, naming the successor - and it leaves `/openapi.json` and the MCP tools |
+| `successor` | what to use instead: a saved query's name, a path or a URL | `Link: </q/films_v2>; rel="successor-version"` - under the same `/w/<workspace>` prefix the call used |
+
+- They change in place on a version (`PATCH /api/v1/queries/{name}/versions/{n}`, audited as `set_query_lifecycle`),
+  as a query's limits do, and a new version keeps them unless it gives its own - a new version of a deprecated query
+  is deprecated. `"deprecated": false` undoes all three.
+- **Who to tell:** a query's detail (`GET /api/v1/queries/{name}`) has `lifecycle` - the three fields and `callers`,
+  who ran it in the last 7 days - while its published version is deprecated.
+- In a configuration file they're fields of the query, kept when the file leaves them out.
+- A deprecated query is served by Python, not the data plane: its headers, and its 410, are Python's.
+- In the Console: the query's **Lifecycle** tab, with who called it lately.
 
 ## Response caching
 
@@ -313,7 +405,7 @@ before 1.0 still runs. A saved query's own name is listed over MCP as a tool, wh
 
 | Rule | Applies to | Meaning |
 |------|-----------|---------|
-| `type` | any | `int`, `float`, `str` or `bool` (aliases `integer`, `number`, `string`, `boolean`). Query-string text is converted; JSON values must already have the right type. Untyped parameters accept any single value. |
+| `type` | any | `int`, `float`, `str` or `bool` (aliases `integer`, `number`, `string`, `boolean`), or `list` ([experimental](#list-parameters), with `items`). Query-string text is converted; JSON values must already have the right type. Untyped parameters accept any single value. |
 | `required` | any | Defaults to `true`, or to `false` when a `default` is given. An optional parameter with no value and no default is bound as `NULL`, so `(:title IS NULL OR title LIKE :title)` works. |
 | `default` | any | Used when the request supplies nothing. It must itself satisfy the other rules. Cannot be combined with `"required": true`. |
 | `enum` | any | The value must be one of these. |
@@ -324,6 +416,7 @@ before 1.0 still runs. A saved query's own name is listed over MCP as a tool, wh
 | `example` | any | A sample value, shown in `/openapi.json` and in the MCP tool's input schema. It must itself satisfy the other rules. |
 | `embed` | text | [Semantic search](#semantic-search), experimental: the caller passes text, and the server turns it into a vector (`pgvector`) before binding it. Text only; not combinable with `from_claim`. |
 | `from_claim` | any | Take the value from a claim of the caller's [sign-in token](#signed-in-users-jwt) - e.g. `"sub"` - never from the request. Always required; no `default`. |
+| `items`, `min_items`, `max_items` | lists | A [list](#list-parameters)'s item type (`int`, `float`, `str`), and how many items it takes (1 to 1000 by default). |
 
 Requests that break a rule are rejected with **400** before anything reaches the database, with every problem listed:
 
@@ -336,6 +429,29 @@ Requests that break a rule are rejected with **400** before anything reaches the
 
 Parameters used in the SQL but not declared still work: they are required and passed through as supplied.
 Requests rejected this way are not recorded in the query's `execution_history`.
+
+### List parameters
+
+> **Experimental**: new in 0.56 (a production test's `IN (:ids)`); its rules and how a query string gives one may
+> change before it graduates.
+
+A `list` parameter is for `IN (:ids)`: `{"type": "list", "items": "int"}`, its items `int`, `float` or `str`. A
+caller gives it as a JSON array in a POST body (`{"params": {"ids": [1, 2, 3]}}`), or in the query string as the
+name repeated: `?ids=1&ids=2&ids=3`, which is how OpenAPI describes an array and how generated clients send one. Each
+item is bound on its own - the SQL sent is `IN (%s, %s, %s)` - so a list never becomes SQL text, and an index on the
+column is used as for any value.
+
+~~~json
+{"ids": {"type": "list", "items": "int", "min": 1, "max_items": 50, "description": "Order ids"}}
+~~~
+
+The value rules (`enum`, `min`/`max`, `min_length`/`max_length`, `pattern`) apply to each item, and two more to the
+list: `min_items` (default 1, and at least 1: `IN ()` isn't SQL) and `max_items` (default and at most 1000). A
+bad list is a 400 that names the item: `ids item 2 must be an integer`, `ids must have at most 50 items`. In the
+query string any other parameter still takes its first value. An optional list with no value binds a single `NULL`,
+so `IN (:ids)` then matches nothing. A list can't be `embed` or `from_claim`. The v1 API reads it back as
+`"type": "array"` with `items` (`integer`, `number`, `string`), `min_items` and `max_items`, and takes that shape too.
+In the Console's Run tab a list is typed comma-separated and sent as the name repeated. The data plane serves it.
 
 ### Text placeholders (legacy)
 
@@ -371,7 +487,7 @@ tag.
   object's own field (`connection_name`). "Role" is two things, always said apart: an API key's *role*, a template of
   grants (`/api/v1/roles`), and an administrator's `role`, what they may do (owner, admin, developer, auditor). The
   routes outside `/api/v1` keep their original snake_case (`/execute_sql`).
-- **Lists that grow are paged** - `/history`, `/audit`, `/write-requests`: `limit`, and the response's
+- **Lists that grow are paged** - `/history`, `/audit`, `/write-requests`, `/jobs`: `limit`, and the response's
   `next_cursor`, sent back as `cursor` for the next page (`null` on the last). Every other list is complete in one
   answer - what an administrator configures (queries, connections, deleted connections, keys, roles), or a window
   with its own `limit` (an export's newest `runs`). Paging may be added to one later, opt-in: without `limit`, still
@@ -393,12 +509,13 @@ tag.
 | `DELETE /api/v1/queries/{name}` | Delete it and every version. |
 | `POST /api/v1/queries/{name}/versions` | Add a version: a draft unless `"publish": true`. The published version keeps serving. A body without `mcp` keeps the query's own - its published version's, or else its newest one's - since it's switched in place, below; `mask` is the body's, like every other field. |
 | `GET /api/v1/queries/{name}/versions/{n}` | One version. |
-| `PATCH /api/v1/queries/{name}/versions/{n}` | Change its `cache_ttl` or `mcp` (MCP-tool exposure) in place - not a new version. |
+| `PATCH /api/v1/queries/{name}/versions/{n}` | Change its `cache_ttl`, `mcp` (MCP-tool exposure) or `record_parameters` (whether run history keeps each run's parameter values, off by default; audited as `set_record_parameters`) in place - not a new version. A new version keeps the query's `record_parameters` unless it says otherwise. |
 | `DELETE /api/v1/queries/{name}/versions/{n}` | Delete one version; see [Drafts and publishing](#drafts-and-publishing) for what happens to the published one. |
 | `POST /api/v1/queries/{name}/publish` | `{"version": n}`: publish a draft, or an older version to roll back. |
 | `POST /api/v1/queries/{name}/unpublish` | Stop serving it; every version is kept. |
-| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables. |
-| `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. |
+| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables. |
+| `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. A run of a version with `record_parameters` on carries `parameters`, the values it was bound with (text cut at 200 characters); no run keeps them otherwise ([Data protection](DATA_PROTECTION.md)). |
+| `GET /api/v1/queries/{name}/stats` | Its figures from every run counted, by the hour: `runs`, `errors`, `avg_duration_ms`, `max_duration_ms`, `avg_rows` (per successful run), `last_run_at`, `days` (runs and errors per day, in the server's time zone), `last_24_hours`, and `since`, the first hour counted. `version` for one version; every version without it. History keeps each version's newest runs (`QUERYAPIGATE_HISTORY_LIMIT`, 50) or a sample of them (`QUERYAPIGATE_HISTORY_SAMPLE_RATE`), so totals are read here, not from it: every run is counted, sampled out or not, served by Python or a data plane. Kept 400 days; counting starts at the upgrade to 0.55, from the runs history held then. |
 | `POST /api/v1/queries/validate` | Check a definition without saving it. Returns every problem found, the parameters the SQL uses and the tables it reads. |
 
 v1 names fields for what they are: `sql` (not `sql_query`), `parameters` (not `query_parameters`), and no
@@ -500,6 +617,7 @@ and those `workspaces`.
 | `GET /api/v1/collections` | Every collection by `name`, with its `queries` and the `keys` and `roles` whose grants reach it; `uncollected` lists the queries in none. File a query under one with `PATCH /api/v1/queries/{name}`. |
 | `PATCH /api/v1/collections/{name}` | Rename it: `{"name": "new"}`. Grants follow, and nobody's access narrows part-way. Into an existing collection only with `"merge": true` (409 `collection_exists` otherwise), which also finishes a rename that was interrupted. |
 | `GET /api/v1/collections/{name}/postman` | The collection as a Postman Collection v2.1 file. It holds no key. |
+| `POST /api/v1/collections/import` | A collection bundle - `{"bundle": {...}, "on_conflict": "fail", "collection": null, "dry_run": false}` - imported as `queryapigate collection import` does: checked whole, then all or nothing (409 `query_exists` on a conflict). The answer lists each query with what happens to it (`created`, `new_version`, `skipped`, `conflict`), the connections not defined here, and the keys and roles gaining access. `dry_run: true` answers that and writes nothing, reporting a conflict instead of refusing it. See [Exporting and importing a collection](#exporting-and-importing-a-collection). |
 | `GET /api/v1/examples` | Whether the [example APIs](EXAMPLES.md) are installed: `loaded`, or `partial` after an interrupted load, and what they are. |
 | `POST /api/v1/examples` | Install them, the example workspace and its members too (idempotent; completes an interrupted load). The example keys' secrets and the members' admin tokens are in the response, shown this once. 409 `examples_conflict`, changing nothing, if something that isn't an example holds one of their names. A server-wide owner's. |
 | `DELETE /api/v1/examples` | Remove exactly what is marked as an example, and the example workspace unless something of yours is in it (`workspace_kept`). `keys_still_granted` names other keys granted an example collection, whose grant now reaches nothing. A server-wide owner's. |
@@ -669,6 +787,20 @@ part-way, re-run with `--on-conflict skip` to finish. `--collection NAME` import
 than the bundle's. Like `queryapigate export`, it runs in-process against `QUERYAPIGATE_HOME` with the same reach
 as the admin key - no server needs to be running.
 
+**Over the API and in the Console.** `POST /api/v1/collections/import` takes the same bundle, with `on_conflict`,
+`collection` and `dry_run` as the command line's options (`queries.write`). With `"dry_run": true` it answers what
+would happen to each query - `created`, `new_version`, `skipped` or `conflict` - and reports a conflict rather than
+refusing it, so it can be shown first. Filing new queries in a collection that API keys or roles are granted gives
+them reach they don't have now, so that takes `access.write` (owners and admins), as moving a query in does; the
+answer's `gaining_access` names them. The audit log records an `import_collection` entry with the counts, beside each
+query's `save_query`. In the Console, **API Repository → Import collection** picks the file, shows that preview,
+asks what to do with queries that already exist, and imports.
+
+~~~sh
+curl -X POST localhost:5000/api/v1/collections/import -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d "{\"bundle\": $(cat reporting.json), \"on_conflict\": \"skip\", \"dry_run\": true}"
+~~~
+
 ## Configuration as code
 
 > **Stable** since 0.30, under the compatibility promise ([what that means](../CHANGELOG.md#versioning-and-compatibility)). Kinds and
@@ -706,6 +838,26 @@ store of its own:
 QAG_API_KEY=<owner key> queryapigate config diff  --server https://prod.example.com queryapigate.yaml
 QAG_API_KEY=<owner key> queryapigate config apply --server https://prod.example.com queryapigate.yaml
 ~~~
+
+`GET /api/v1/config/export` (`?kinds=`, `?examples=true`; owners only) is the other way: a running server's
+configuration, as `config export` writes it - `queryapigate config export --server URL` saves it to a file.
+
+**Promoting between environments.** `queryapigate config promote` does both in one step - development to staging,
+staging to production - exporting from one running server and applying to the other, every change audited there:
+
+~~~sh
+QAG_FROM_API_KEY=<dev owner key> QAG_TO_API_KEY=<prod owner key> \
+  queryapigate config promote --from https://dev.example.com --to https://prod.example.com --dry-run
+~~~
+
+- It copies **saved queries and their descriptions** by default. Connections, keys and roles usually differ by
+  environment - another database host, other callers - so they're copied only when `--kinds` names them. A query
+  promoted needs its connection to exist on the target under the same name.
+- `--dry-run` shows what would change on the target, and changes nothing; `--prune` also deletes there what a file put
+  there and the source no longer has. A password the source holds as a value travels as a `${VAR}` reference, to set
+  where the target runs.
+- Each server's key is in its own environment variable (`QAG_FROM_API_KEY`, `QAG_TO_API_KEY`, else `QAG_API_KEY`) -
+  never an argument. Both must be an owner's (`config.apply`). With workspaces, `--workspace` names the one to copy.
 
 ~~~yaml
 format: queryapigate-config
@@ -1340,6 +1492,21 @@ ceiling every caller already sits under, and a per-key limit still applies even 
 on its own. Omitted (or `null`) means no limit of this key's own - `PATCH /api/v1/api-keys/<name>` with an
 explicit `{"rate_limit": null}` clears an existing one, the same pattern `expires_at` uses.
 
+**Bursts.** A key's bucket starts full, so `1000/hour` lets it spend all 1000 calls in its first second.
+`rate_limit_burst` caps how many may come at once:
+
+~~~json
+{"name": "acme-corp", "connections": [], "queries": ["monthly_revenue"], "rate_limit": "1000/hour",
+ "rate_limit_burst": 20}
+~~~
+
+The bucket holds 20 calls and refills at the limit's own pace, one every 3.6 seconds, so the key makes 20 calls at
+once, then about one every 3.6 seconds, and never more than 1000 in an hour. It's a whole number from 1 to the
+limit's count, and needs a `rate_limit`: clearing the limit clears its burst, and lowering the limit below the burst is
+refused. Roles carry it too, and a key created from a role copies it. The server-wide `QUERYAPIGATE_RATE_LIMIT` has
+its own, `QUERYAPIGATE_RATE_LIMIT_BURST`. A refusal is the same `429` with `Retry-After`; `X-RateLimit-Key-Limit` is
+still the limit's count.
+
 ### Per-key limits: concurrency, time and rows
 
 A rate limit counts calls, not their cost: twenty slow queries a minute stay under `60/minute` and can still hold
@@ -1364,6 +1531,45 @@ give one caller less than the server allows - each **narrows** the server's own 
   key's `effective_limits` (`GET /api/v1/api-keys/{name}`) says what each comes to now.
 - **Signed-in users** get their role's, counted per user. Administrators and the break-glass key have none.
 - `null` clears one (`PATCH /api/v1/api-keys/{name}` with `{"max_rows": null}`), as for `rate_limit`.
+
+### A saved query's own limits
+
+A key's limits protect the server from one caller. A heavy query - a report that scans a big table - is exposed to
+every key that can reach it, so protecting the database behind it that way means limiting each of them. A saved query
+can carry limits of its own, counted **across every caller**, administrators too:
+
+| Field | Limits | Over it |
+|---|---|---|
+| `max_concurrent` (1-1000) | runs of this query at once, across every caller and instance - a stream holds its place until its last row | `429 query_busy`, `Retry-After: 1` |
+| `rate_limit` | runs of this query, in the keys' grammar (`100/minute`) | `429 query_rate_limited`, with `Retry-After` |
+| `rate_limit_burst` | how many of `rate_limit`'s runs may come at once (see [bursts](#per-key-rate-limiting)) | |
+
+Set them when saving a version (`POST /api/v1/queries`, `.../versions`), or change them in place, as `cache_ttl` is:
+
+~~~bash
+curl -X PATCH -H "X-API-Key: $ADMIN" -H "If-Match: $ETAG" -H 'Content-Type: application/json' \
+  -d '{"rate_limit": "600/minute", "rate_limit_burst": 20, "max_concurrent": 4}' \
+  http://localhost:5000/api/v1/queries/monthly_revenue/versions/3
+~~~
+
+`null` clears one; clearing `rate_limit` clears its burst. A new version that leaves them out keeps the query's own,
+and so does a configuration file - neither lifts a limit by leaving it out. What counts is a run that reaches the
+database: REST, a stream, an MCP tool, a live query's re-run. A **cached answer doesn't**, so `cache_ttl` and a rate
+limit work together - the limit caps how often the database is asked. Neither do ad-hoc SQL on the same tables, nor a
+scheduled export, which isn't a call. With `QUERYAPIGATE_REDIS_URL` they're counted in Redis, one budget across
+instances. Without Redis, a query with limits of its own is served by Python, never the data plane, so every run is
+counted in one place; with it, the data plane counts them in the same buckets.
+
+**Every saved query also has a share of a server process's request threads** (`QUERYAPIGATE_QUERY_SHARE`, default
+`0.5`), with nothing to set on the query. While a query is slow - one of its runs has taken a second or more, now or in
+the last minute - it may hold at most that share of the threads at once. Its further calls are refused at once with
+`503 query_share` and `Retry-After: 1`, so the other queries keep the rest of the threads: waiting would hold a thread
+too. A fast query is never refused, however many threads it holds. It is per process, needs no Redis, and counts what
+`max_concurrent` counts: runs that reach the database. `/metrics` counts the refusals per query
+(`queryapigate_query_share_refused_total`), the server logs the first one per query, and 10 in an hour raise the
+`query_share` alert. The data plane gives each query
+the same share of its pool, and waits instead, which costs it nothing.
+Refusals feed the `query_limited` alert. In the Console: the query's **Limits** tab.
 
 ### Usage quotas
 
@@ -1668,6 +1874,37 @@ The MCP server and `queryapigate events` send the same, but HSTS. `Server` carri
 exact Swagger UI release, each file with its Subresource Integrity hash, and its CSP allows exactly those files and
 its own script - a changed file on the CDN is refused by the browser, rather than run on the page where people type
 their API key.
+
+## Compression
+
+A response of 1 KiB or more is gzipped for a client that sends `Accept-Encoding: gzip` - most HTTP clients do - and
+says so with `Content-Encoding: gzip`. A page of JSON rows is about 8x smaller (150 KB in under a millisecond).
+
+- **What:** pages in every text format (JSON, NDJSON, CSV, TSV, XML, YAML), streams - chunk by chunk, each sent as
+  it's compressed, so rows still arrive as they're read - `/openapi.json`, the Management API, and the Console's files
+  (compressed once, kept by their `ETag`). The data plane compresses the pages it serves on the same rules.
+- **Not:** Parquet and XLSX (compressed already), a `HEAD`, a 204/206/304, `/auth/` - and a response carrying a secret
+  shown once: a new key, an administrator's token, a CDC source's secret, the examples' keys. Compression beside text
+  a caller chose is how BREACH reads a secret out of HTTPS.
+- `Vary: Accept-Encoding` is on every response that could be compressed, so a cache between never hands a gzipped
+  body to a client that didn't ask. `ETag`s are left as they are; `If-None-Match` and `If-Match` also take the weak
+  `W/"..."` form a compressing proxy makes of them.
+- `QUERYAPIGATE_COMPRESSION=off` turns it off - for a proxy in front that compresses already.
+
+## Health and readiness
+
+| Endpoint | Answers | For |
+|---|---|---|
+| `GET /health` | `200 {"status": "ok", "version", "time_zone", "utc_offset"}` whenever the process runs | liveness: restart the process when it stops answering |
+| `GET /ready` | `200 {"status": "ready", "checks": {...}}`; `200 "degraded"` when Redis is down; `503 "not_ready"` when the metadata store doesn't answer | readiness: send traffic only while it answers 200 |
+
+`/ready` checks the metadata store - every call reads a key or a query from it - and Redis, when
+`QUERYAPIGATE_REDIS_URL` is set. Redis doesn't fail it: rate limits, quotas and concurrency fall back to counting per
+instance and the cache to a miss, and taking every instance out at once when Redis goes down would make an outage of
+a degraded service. It says which check failed, never why (an error can name a host): the log has that. Both need no
+key and aren't rate limited; `/ready`'s answer is reused for a second, so probes cost the store at most a query a
+second. The MCP server and `queryapigate events` answer both on their own ports. The Helm chart, the Kubernetes
+manifest and the scale-out Caddyfile probe readiness on `/ready` and liveness on `/health`.
 
 ## Observability
 
@@ -2119,6 +2356,170 @@ the last reported change.
 `queryapigate events` runs the queries itself, so it needs the main server's database drivers and network access;
 and on a `jdbc` or `h2` connection a change to any table re-runs every live query on it.
 
+## Async jobs
+
+> **Experimental** - new in this release ([ADR 0035](adr/0035-async-jobs-and-webhooks.md)): `Prefer: respond-async`,
+> the `/api/v1/jobs` routes, a job's fields, the `job.finished` event and the settings may change. Off unless
+> `QUERYAPIGATE_JOBS` is on ([what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
+
+A query that takes minutes - a month-end report, a large aggregation on a warehouse - can still be an API. Send the
+call with `Prefer: respond-async` (RFC 7240) and it isn't run in the request: it is answered `202 Accepted` with a
+`Location` to poll, and run in the background.
+
+```http
+POST /q/month_end_report HTTP/1.1
+Prefer: respond-async
+X-API-Key: ...
+
+{"params": {"month": "2026-11"}, "format": "csv"}
+```
+
+```http
+HTTP/1.1 202 Accepted
+Location: /api/v1/jobs/job_8f2c1a9e04b7d3e15c6a2b9f0d4e7a31
+Preference-Applied: respond-async
+Retry-After: 2
+
+{"id": "job_8f2c1a9e04b7d3e15c6a2b9f0d4e7a31", "status": "queued", "query": "month_end_report", "kind": "saved", ...}
+```
+
+- **Where:** `/q/<name>` (GET or POST) and `/execute_sql`. A MongoDB saved query, an MCP tool call and a live query
+  ignore the preference, as RFC 7240 allows, and so does a server with jobs off: the answer is the synchronous one,
+  with no `Preference-Applied` - that's how a client tells.
+- **Checked before the 202:** everything a synchronous call checks - the caller's grants and the query's reach, the
+  parameters against their rules, the statement against `allowed_tables`, writes and `allowed_write_ops`, masking, the
+  body's size, rate limits and the usage quota. A call that would be refused is refused the same way, at once. The
+  job counts as a call when it's accepted; its rows count as they're produced.
+- **The whole result:** a job runs the query as `?stream=true` does (`QUERYAPIGATE_STREAM_MAX_ROWS` caps it), in
+  `json`, `ndjson`, `csv`, `tsv` or `parquet`. `page`, `page_size` and `cursor` are `400 invalid_paging`; another
+  format is `400 invalid_format`.
+- **Writes** may be jobs, under the same rules as the call; a write runs as the paged call does, in a page as large as
+  the server allows. `Idempotency-Key` applies when it's sent: a retried submit gets the same job back
+  (`Idempotent-Replayed: true`), for a read or a write.
+- **At most `QUERYAPIGATE_JOB_MAX_QUEUED`** (default 10) jobs queued or running per caller: more is
+  `429 too_many_jobs`.
+
+**Running.** Each `queryapigate serve` process runs `QUERYAPIGATE_JOB_WORKERS` jobs at a time (default 2), on threads
+of their own - never the request threads - oldest first, from a queue in the store that every instance shares. A job
+runs as its caller **as they are when it starts**: a key revoked, deactivated or expired while it waited, an
+administrator removed, a role deleted fails it with `unauthorized`. It runs through the same code as the call, so
+masking, `max_concurrent`, the query's own limits, history (`transport: "job"`) and tracing apply.
+`QUERYAPIGATE_JOB_TIMEOUT` (default an hour) is its time limit, in place of `QUERYAPIGATE_QUERY_TIMEOUT`; a key's own
+`query_timeout`, and a `timeout` the call asked for, still bound it.
+
+A job whose server process stopped while it ran is run again once, by any instance, once its lease lapses (a minute);
+a second stop fails it with `job_interrupted`. A write is never run again: it may have committed, so it fails with
+`job_interrupted` at once, saying so.
+
+### The job resource
+
+| Route | What |
+|---|---|
+| `GET /api/v1/jobs/{id}` | The job: `status` (`queued`, `running`, `succeeded`, `failed`, `cancelled`), its times, `rows`, and `result_url` once succeeded, or `error` (`{error, code}`) once failed. `Retry-After` while queued or running. Its caller also sees `request` - the query string and body it was sent with. |
+| `GET /api/v1/jobs/{id}/result` | The result, as the call would have sent it (`Content-Type`, `Content-Disposition`, `X-Row-Count`). Sent gzipped as it's stored to a client that accepts gzip. `409 job_not_succeeded` before it has one; `410 job_result_expired` once it's gone. |
+| `DELETE /api/v1/jobs/{id}` | Cancel. A queued job never runs (`200`, `cancelled`). A running one is stopped at its next row (`202`, `cancel_requested: true`), on whichever instance runs it - a statement that hasn't produced a row yet runs until it does or its time limit ends it. A write already committed stays committed. `409 job_finished` for a job that already ended. |
+| `GET /api/v1/jobs` | The caller's jobs, newest first: `limit` (default 50, at most 200), `cursor` (the last page's `next_cursor`), `status`, `query`. |
+
+- **A job is its caller's.** Another key or user gets `404 job_not_found` for it, as for one that never existed - and
+  a new key given a deleted key's name doesn't get the old key's jobs. An administrator whose role has `jobs.read`
+  (owners and admins) sees every job of the workspace in the list (`?mine=true` for their own) and by id, with its
+  `caller` - never its `request` (parameter values can be personal data) or its result. With `jobs.cancel` they may
+  cancel one, which is audited (`cancel_job`).
+- **Results are kept** gzipped in the store for `QUERYAPIGATE_JOB_RETENTION_HOURS` (default 24), up to
+  `QUERYAPIGATE_JOB_RESULT_MAX_BYTES` compressed (default 64 MiB). A larger result fails the job with
+  `job_result_too_large`: deliver it with an [export](#exports-to-object-storage) instead. The job itself is kept a
+  week.
+- **IDs** are `job_` and 128 random bits.
+- **`/metrics`** gains `queryapigate_jobs{status}` (queued and running, across instances),
+  `queryapigate_jobs_oldest_queued_seconds` and `queryapigate_jobs_running_here`.
+
+**Hearing it finished.** When a job ends, a `job.finished` event goes to the event log - `job`, `status`, `query`,
+`version`, `connection_name`, `rows`, `result_url`, and `error` for a failed one; never rows. Its `status` filter is
+`success` for a succeeded job and `error` for a failed or cancelled one. A key sees its own on
+[`/events`](#live-events-server-sent-events) (`?type=job.finished`), so an app holding a stream hears its job is done,
+and a [webhook](#webhooks) can POST it to a backend. The app then fetches `result_url` with its own credentials.
+
+## Webhooks
+
+> **Experimental** - new in this release ([ADR 0035](adr/0035-async-jobs-and-webhooks.md)): the `/api/v1/webhooks`
+> routes, the event types and filters, the payload and the settings may change, and it has a security review to pass
+> before it graduates. Off unless `QUERYAPIGATE_WEBHOOKS` is on - webhooks can be set up before, and wait
+> ([what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
+
+A webhook is a subscription to a workspace's event log, delivered by POST - so a CRM, a ticketing system or a
+serverless function hears of a run, a finished job, an agent's write waiting for approval or a live query's change
+without holding a connection open.
+
+```json
+POST /api/v1/webhooks
+{"name": "crm-sync", "url": "https://crm.example.com/hooks/queryapigate",
+ "types": ["job.finished", "query.run"], "filters": {"query": "new_signups", "status": "success"}}
+```
+
+The answer holds `secret` - `whsec_` and 32 random bytes - shown this once: the receiver checks each POST's signature
+with it. It's stored encrypted like a connection password (`queryapigate rekey` moves it to a new key).
+
+| Field | What |
+|---|---|
+| `url` | `https://` only. `http://` only to `localhost`, with `QUERYAPIGATE_WEBHOOK_ALLOW_HTTP=1`, for development. No credentials in it. |
+| `types` | Which events: `query.run` (a run, saved or ad-hoc), `job.finished` ([Async jobs](#async-jobs)), `write_request.created` (an agent's write waiting for approval, ADR 0008 - never its arguments), `live.changed` (a [live query](#live-queries)'s result changed - the query, never its rows). |
+| `filters` | The event stream's: `query`, `connection`, `status` (`success` or `error`), `kind` (`saved` or `adhoc`). They narrow, never widen. |
+| `as_key` | An API key's name: the webhook gets what that key sees on `/events` - its own runs and jobs. Without it, every event of the workspace. |
+| `active` | `false` pauses it; switched back on, it resumes from where it stopped. |
+| `description` | For people. |
+
+**The request** follows the [Standard Webhooks](https://www.standardwebhooks.com) specification, so a receiver can
+use its libraries: one event per POST, the body `{"id", "type", "occurred_at", "data"}` - `data` the event as the stream
+sends it - with these headers:
+
+- `webhook-id`: the event's id, the same on every retry - a receiver drops a repeat;
+- `webhook-timestamp`: seconds since the epoch;
+- `webhook-signature`: `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>`, keyed by the
+  secret's bytes (base64-decoded, without `whsec_`).
+
+`POST /api/v1/webhooks/{name}/rotate` makes a new secret, shown once; the old one signs too for `grace_minutes`
+(default a day, `0` stops it at once), each signature space-separated in `webhook-signature`, so the receiver can roll
+over without refusing one. `DELETE .../previous` ends that early.
+
+**Delivery.** At least once, in event order, per webhook: each has a cursor - the last event acknowledged - and a
+lease in the store, so one instance delivers it at a time. A `2xx` within 10 seconds acknowledges; anything else - a
+status, a timeout, a refused connection, a redirect (never followed) - is retried after 10 s, 1 min, 10 min, 1 h, then
+every 6 h. An event that is about to age out of the log (`QUERYAPIGATE_EVENTS_RETENTION_HOURS`) before it's delivered
+is skipped and counted as **dropped** - on the webhook's `delivery.dropped`, and in `/metrics` - never silently. A
+webhook that has acknowledged nothing for 24 hours is `failing`, and raises the `webhook_failing` alert. One request
+at a time keeps the order: a receiver that takes 100 ms caps a webhook at about 10 events a second - for every run
+of a busy server, the [run store](DEPLOYMENT.md#a-clickhouse-run-store) or `/events` is the tool.
+
+`GET /api/v1/webhooks/{name}` shows how delivery stands: `delivery.last_event_id`, `delivered`, `dropped`,
+`last_delivered_at`, `attempts`, `next_attempt_at`, `last_error` (a status, or why there was none in fixed words -
+`connection refused`, `no answer within 10 s`, a TLS or SSRF refusal; never the response's body, and never an
+exception's own text, which is in the server's log), `failing_since` and `failing`. `POST .../test` sends a
+`webhook.test` event at once and answers with the status it got.
+
+**Connecting.** A name that resolves to several addresses - `localhost` to `::1` and `127.0.0.1`, a receiver with IPv6
+and IPv4 - is tried address by address, in the resolver's order, until one answers; each was checked first.
+
+**Where a webhook may point.** It makes the server send requests to a URL an administrator chose, so:
+
+- the host is resolved when each request is made, and every address it resolves to must be a public one - loopback,
+  private (RFC 1918, RFC 4193), link-local (which includes the cloud metadata service at `169.254.169.254`), CGNAT,
+  multicast and unspecified addresses are refused, unless the host is listed in `QUERYAPIGATE_WEBHOOK_ALLOWED_HOSTS`
+  (comma-separated, for a receiver inside your network on purpose);
+- the connection goes to the address checked, so the name can't be rebound between the check and the connect - TLS
+  still checks the certificate against the name;
+- no redirect is followed, and at most 4 KiB of the response is read, then discarded;
+- with `HTTPS_PROXY` set, the request goes through the proxy (`CONNECT host:port`), after the same check - the proxy is
+  then your egress control (`NO_PROXY` is honoured).
+
+| Route | Capability |
+|---|---|
+| `GET /api/v1/webhooks`, `GET /api/v1/webhooks/{name}` | `webhooks.read` - owners, admins, developers |
+| `POST /api/v1/webhooks`, `PATCH`/`DELETE /api/v1/webhooks/{name}`, `POST .../rotate`, `DELETE .../previous`, `POST .../test` | `webhooks.write` - owners and admins; audited |
+
+A webhook belongs to one workspace and sees only its events. Configuration as code manages them as the `webhooks`
+kind, and the Console's **Delivery -> Webhooks** screen lists them with their delivery, creates, tests, rotates and
+removes them. **Delivery -> Jobs** lists the workspace's jobs for a role with `jobs.read`, and cancels one.
+
 ## Alerts
 
 > **Stable** since 0.20, under the compatibility promise ([what that means](../CHANGELOG.md#versioning-and-compatibility)). New kinds and fields may still be added - a
@@ -2152,6 +2553,8 @@ already reported or dismissed. `target` names what to fix: a `key`, `query`, `co
 | `query_slow` | warning | A saved query's median successful run (of its last 50 in 7 days, 5 or more) is over `QUERYAPIGATE_SLOW_QUERY_THRESHOLD` - typically slow, not slow once |
 | `key_rate_limited` | warning | A key's own `rate_limit` refused it 10 times or more in the last hour |
 | `client_rate_limited` | warning | `QUERYAPIGATE_RATE_LIMIT` refused one client address 10 times or more in the last hour |
+| `query_limited` | warning | A saved query's own `rate_limit` or `max_concurrent` refused 10 calls or more in the last hour |
+| `query_share` | warning | A slow saved query was refused 10 calls or more in the last hour for holding its share of a server process's threads (`QUERYAPIGATE_QUERY_SHARE`, `503 query_share`) |
 | `history_failed`, `history_dropped` | warning | Runs could not be recorded, or were dropped because the store could not keep up |
 | `instances_not_shared` | warning | Several processes share this store, and some of them without Redis - their rate limits and cache are per process |
 | `instances_versions_differ` | warning | Processes sharing this store run different versions - expected only during a rolling upgrade |
@@ -2167,6 +2570,7 @@ already reported or dismissed. `target` names what to fix: a `key`, `query`, `co
 | `writes_awaiting_approval` | warning | AI agents' writes are waiting for a person to approve them; each expires unapproved after `QUERYAPIGATE_WRITE_APPROVAL_MINUTES` |
 | `sso_unreachable` | critical | Console sign-in through SSO is on, but the identity provider's metadata can't be fetched - nobody can sign in that way; open sessions keep working |
 | `agent_unusual_volume` | warning | An AI agent read at least `QUERYAPIGATE_ALERT_AGENT_ROWS` rows over MCP in the last hour, and ten times its own average hour - see [Agent usage](#agent-usage) |
+| `webhook_failing` | warning | A [webhook](#webhooks) has acknowledged nothing for 24 hours (experimental); it keeps retrying every 6 hours, and events that age out meanwhile are counted as dropped |
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -2178,6 +2582,49 @@ The history checks read the newest 5,000 runs, so their cost doesn't grow with h
 and history-write counts are this process's own, since it started (like `/metrics`): with several instances, each
 reports its share. For production paging, alert on `/metrics` from Prometheus too - this list is for the people
 running QueryAPIGate day to day, not a replacement for an on-call alerting system.
+
+## Security posture
+
+`GET /api/v1/security/posture` (`access.read`: owners, admins, auditors) answers what could be safer, check by check,
+with what each found and what to change - and a score. It reads what the server holds - keys, roles, saved queries,
+connections, administrators and settings - never a database, so it answers at once. In the Console: **Access →
+Security posture**.
+
+~~~json
+{"score": 70, "grade": "C", "counts": {"fail": 6, "manual": 1, "pass": 9}, "checked_at": "2026-12-01 10:14:09",
+ "checks": [{"id": "pii_masked", "title": "Personal data is masked", "severity": "high", "status": "fail",
+             "summary": "6 columns that look like personal data - a name, an email, an address - leave saved queries unmasked.",
+             "fix": "Add a masking rule (hash, mask or drop) on the query, or on every key and role that calls it - ...",
+             "items": [{"name": "example_all_rentals", "type": "query", "note": "customer.first_name"}],
+             "scope": "workspace"}]}
+~~~
+
+A check is `pass`, `fail` - with the objects it found (`items`) and the `fix` - or `manual`: something only its
+operator can check. Each failure costs the score by its severity - critical 40, high 15, medium 7, low 3 - and the
+grade follows: A from 90, B from 75, C from 60, D from 40, else F. Checks come failed first, most severe first.
+
+| Check (`id`) | Severity | Fails when |
+|---|---|---|
+| `open_server` | critical | No credential is configured: local callers are an unrestricted administrator |
+| `pii_masked` | high | A saved query returns a column that looks like personal data - a person's name, an email, a phone number, an address, a date of birth, a card or IBAN, a password - and neither its own masking rules nor every key and role in the workspace mask it. Found by the column's name, or by a description (the connection's or the query's) that says so; a `SELECT *` isn't seen into |
+| `passwords_encrypted` | high | A connection keeps its password in the store as plain text (no `QUERYAPIGATE_ENCRYPTION_KEY`) |
+| `narrow_writes` | high | With writes on, a key or role may write with neither `allowed_write_ops` nor `allowed_tables` |
+| `shared_admin_key` | medium, low | `QUERYAPIGATE_API_KEY` is set beside named owners (medium), or everyone shares it (low) |
+| `stale_admins` | medium | An active administrator hasn't been active in 90 days |
+| `writes_unused` | medium | `QUERYAPIGATE_ALLOW_WRITES` is on, but no key, role or agent tool writes |
+| `scoped_connections` | medium | A key or role reaches every connection (`"*"`) |
+| `keys_used` | medium | An active key hasn't been used in `QUERYAPIGATE_ALERT_KEY_UNUSED_DAYS` (default 90) |
+| `agent_writes_approved` | medium | A saved query lets an agent insert without approval (`agent_writes: insert`) |
+| `server_rate_limit` | low | There is no `QUERYAPIGATE_RATE_LIMIT`, so guessing keys isn't slowed |
+| `mcp_oauth` | low | Saved queries are MCP tools, but agents can't sign in as their users (no OAuth for MCP) |
+| `keys_expire` | low | An active key has no `expires_at` |
+| `keys_expired` | low | An expired key is still marked active |
+| `keys_pinned` | low | An active key has no `allowed_ips` |
+| `read_only_accounts` | manual | Always: QueryAPIGate can't see what a database account may do - give each connection one that can only read what its queries need |
+
+The checks on keys, roles, queries and connections read the workspace the request is in. The server's own -
+`open_server`, `shared_admin_key`, `server_rate_limit`, `stale_admins`, `mcp_oauth`, `writes_unused`, marked
+`"scope": "server"` - are shown to a server-wide role only, as alerts are.
 
 ## Agent usage
 
@@ -2510,6 +2957,333 @@ checked in addition to it, never instead of it. Unlike `/openapi.json`, `/catalo
 requires authentication like any other functional endpoint, since the whole point is answering "what can *I*
 use," which needs a resolved caller to mean anything.
 
+## Typed result columns
+
+> **Experimental** (ADR 0034): the kinds, the `result_columns` and `column_types` fields, the describe route and
+> command, and the row schemas may change before it graduates, ahead of 1.0.0-rc1.
+
+A saved query's result columns and their types are known before it runs. When a version is saved, its statement is
+**described**: run for no rows (`LIMIT 0` where the window is its own), with each parameter bound to its default, else
+its example, else `NULL`, and the driver's column description read. Each column gets a **kind** - the shape of its
+value on the wire - and the database's own name for its type:
+
+~~~json
+"result_columns": {"source": "describe", "described_at": "2026-12-01 10:00:00", "error": null, "columns": [
+  {"name": "id", "kind": "integer", "db_type": "int8", "nullable": true},
+  {"name": "amount", "kind": "decimal", "db_type": "numeric(12,2)", "nullable": true},
+  {"name": "tags", "kind": "array", "db_type": "text[]", "nullable": true, "items": "string"}]}
+~~~
+
+| Kind | Wire value (JSON) | JSON Schema | For example |
+|---|---|---|---|
+| `integer` | number | `integer`, `int64` | `int4`, `BIGINT`, MySQL `BOOLEAN` (a `TINYINT`), H2's `BOOLEAN` (JayDeBeApi gives 1 or 0), `UInt64` |
+| `decimal` | number, its exact digits | `number` | `NUMERIC(p,s)`, `DECIMAL(p,s)` |
+| `float` | number | `number`, `double` | `REAL`, `DOUBLE`, H2's `DECIMAL` (JayDeBeApi gives a float) |
+| `boolean` | `true` / `false` | `boolean` | PostgreSQL and DuckDB `BOOLEAN`, ClickHouse `Bool` |
+| `string` | text | `string` | `TEXT`, `VARCHAR`, `ENUM`, MySQL `JSON` (the connector gives its text) |
+| `uuid` | text | `string`, `uuid` | `UUID` |
+| `date` | `2026-12-01` | `string`, `date` | `DATE` |
+| `timestamp` | `2026-12-01 10:00:00[.ffffff]` | `string`, a pattern | `TIMESTAMP`, `DATETIME` |
+| `timestamptz` | `2026-12-01T10:00:00+05:30` | `string`, `date-time` | `TIMESTAMPTZ`, ClickHouse `DateTime('UTC')` |
+| `time` | `10:00:00`, with an offset for `TIMETZ` | `string`, a pattern | `TIME` |
+| `interval` | a duration's text | `string` | `INTERVAL`, MySQL `TIME` |
+| `binary` | base64 | `string`, `byte` | `BYTEA`, `BLOB`, `VARBINARY` |
+| `json` | an object as its JSON text, a scalar as itself | none | PostgreSQL `JSON`/`JSONB`, ClickHouse `Map` and `Tuple`, DuckDB `STRUCT` |
+| `array` | the array as its JSON text, `"[1, 2]"` | `string` | `int[]`, `Array(String)`, DuckDB lists - `items` says of what |
+| `unknown` | any | none | anything else |
+
+A kind follows what the driver hands over, not the database's name alone: MySQL's `BOOLEAN` is a `TINYINT(1)`, so
+`0`/`1`, an `integer`. A timestamp without a zone isn't RFC 3339 (a space, no offset), so it gets a pattern rather than
+`date-time`. `NaN` and the infinities, which a `DECIMAL` or `FLOAT` can hold, are written as strings. An integer past
+2^53 loses precision in JavaScript - `int64` tells a generator to use a big-integer type. `nullable` is `false` only
+where the database says so (ClickHouse's non-`Nullable` types, JDBC's metadata).
+
+**What can't be described.** A statement that writes is never run to describe it, nor is a MongoDB query (it has no
+types), nor one with a `{name}` text placeholder that has neither a default nor an example. A describe that fails - the
+database is down, the statement errors - never fails the save: `result_columns.error` says why. SQLite reports no
+types: its statement becomes a temporary view, in an in-memory database that attaches the file read-only, and the
+view's declared types are read - plain columns get theirs, a `CAST` does on newer SQLite (3.45 does, 3.34 doesn't), an
+expression stays `unknown`, and SQLite doesn't enforce them unless the table is `STRICT`.
+
+**`column_types`** in a definition fills what a describe couldn't type - a MongoDB query's columns, an SQLite
+expression's: `{"total": "decimal"}`. It may only fill `unknown`: one the database contradicts refuses the save, with
+both kinds in the message. It's a promise the server doesn't check at run time.
+
+**Kept fresh.** The types are kept per version, beside it, not in its definition (`query_result_columns`). A version
+that has none - saved by configuration as code, which doesn't describe, or before this - is described at its first run,
+once. `POST /api/v1/queries/{name}/versions/{n}/describe` (`queries.write`, audited as `describe_query`) describes one
+again - after an `ALTER TABLE` behind a `SELECT *`, or a describe that failed; `queryapigate describe [NAME ...]
+[--all]` does the same from the command line, the ones not described yet by default. The examples are described as
+they load.
+
+**Where they're served**, to each caller as they get them - their masking applied: a dropped column is left out, a
+nulled one is always null, a hashed one is 16 hex characters, a masked one stays text if it was, else null.
+
+- `/openapi.json`: each saved query's JSON rows are `#/components/schemas/<operationId>_row`, one property per column,
+  every one `required`, each with `x-queryapigate-kind` and `x-queryapigate-db-type`. The row stays open (no
+  `additionalProperties: false`), so a result that drifted is never rejected outright.
+- MCP: each saved query tool's `outputSchema` types its rows (`"type": ["integer", "null"]`), its column
+  descriptions alongside.
+- `/catalog`: each query's `columns`, with their kinds.
+
+**What a new version changes.** `POST /api/v1/queries/validate` - the editor's Validate - returns the definition's
+`result_columns`, and, for a new version of an existing query, `changes` against its published version: a column
+`removed`, its `kind` or `nullable` changed (each `breaking`), one `added`, or their `order` changed (which CSV, TSV
+and XLSX read by position) - with the `callers` that ran the published version in the last 7 days when something
+breaks. The Console asks before publishing a breaking change that has callers; the API reports and doesn't block. A
+save's and a publish's audit entries record a breaking change.
+
+**Exports keep their schema.** A Parquet page, a stream, a scheduled export and `queryapigate export` take each
+column's type from the described result - an empty result, or a column of nulls, keeps its schema - for an engine that
+enforces types (not SQLite or MongoDB, and not a type people declared). A kind with no fixed Parquet type (an interval,
+JSON, an array, binary) and a column masking changed are left to the values, as before. A value that doesn't fit its
+column's type fails the export (`result_shape_changed`): the query's result has changed shape since it was described.
+
+## Query plan checks
+
+> **Experimental**: new in 0.56 (a production test's slow queries); which plans are findings, their kinds and
+> messages, and the sample values a check binds may change before it graduates.
+
+A query that reads a big table whole is fast on a test database and slow in production. A lookup by a column with no
+index, a filter that reads millions of rows, a join whose two sides differ in type, character set or collation (so its
+index can't be looked up): each shows in the database's own `EXPLAIN` before anyone calls the query. A **plan check**
+asks for that plan and says what in it reads or sorts a big table:
+
+~~~bash
+curl -X POST -H "X-API-Key: $KEY" "http://localhost:8000/api/v1/queries/orders_by_customer/versions/3/plan"
+~~~
+
+~~~json
+{"query": "orders_by_customer", "version": 3, "dialect": "postgres", "checked_at": "2026-12-04 09:25:04",
+ "rows": 10000, "values": {"customer": "x"}, "error": null, "plan": [{"Plan": {"Node Type": "Limit", "...": "..."}}],
+ "findings": [{"kind": "full_scan", "table": "public.orders", "rows": 9900000,
+               "message": "reads public.orders whole (about 9,900,000 rows), keeping rows where (orders.customer = 'x'::text) - an index on what it filters by would let it read only those"}]}
+~~~
+
+- **What's explained** is what a call sends: the saved SQL with a call's first page (`LIMIT 11`, or the window the
+  query sets itself), each parameter bound to its default, else its example, else its first `enum` value, else a value
+  of its type (`1`, `1.0`, `'x'`, `true`; a list gets one item) - never `NULL`, which a planner sees through. The
+  values used are in `values`. Give a parameter an `example` close to what callers send for the plan they get.
+- **Nothing is run.** `EXPLAIN` plans the statement and returns; it doesn't read the rows. It runs read-only, within
+  the server's query timeout and at most 10 seconds.
+- **A finding is a warning.** A check never stops a query being saved, published or called. It's the Console's
+  **Check plan** on a version's SQL tab, this route, or `queryapigate check-plans` for every published query at once
+  (`--json` for a script, `--fail-on-findings` to make it a CI gate).
+- **Publishing checks it too.** The answer that publishes a version - `POST /api/v1/queries` or `.../versions` with
+  `"publish": true`, or `POST .../publish` - carries its check as `plan_check`, the same object, and the server logs a
+  warning when it has findings. A collection import (`POST /api/v1/collections/import`, and `queryapigate collection
+  import`) checks what it published, for 30 seconds at most: `plan_checks`, and `plan_checks_complete` false when time
+  ran out. Nothing is stored, and only a statement that reads on PostgreSQL or MySQL is checked; a draft isn't, and
+  neither is configuration as code, which a server applies at start. `QUERYAPIGATE_PLAN_CHECK_ON_PUBLISH=off` turns
+  it off.
+- **Big** is `rows` (default 10000, `?rows=` to change it): a table the planner thinks has at least that many rows.
+  The planner's numbers are estimates from the table's statistics; a table never analyzed counts as big on PostgreSQL.
+
+| `kind` | PostgreSQL | MySQL, MariaDB |
+| --- | --- | --- |
+| `full_scan` | A `Seq Scan` with a filter, or one a page can't stop early (under a sort, a join or an aggregate) | `type` `ALL` with `Using where`, in a join, or feeding a sort or a temporary table |
+| `full_index_scan` | - | `type` `index` (every entry of an index) with a filter or in a join - often a join's two sides differing in type, character set or collation |
+| `index_unused` | - | `possible_keys` names an index, and `key` is empty |
+| `big_sort` | A `Sort` of at least `rows` rows | `Using filesort` on a big table |
+| `temporary_table` | - | `Using temporary` on a big table |
+
+A plain `SELECT * FROM big_table` isn't a finding: a call reads its first page and stops. The other connection types
+answer with an `error` (`Plans are checked on PostgreSQL and MySQL connections, not sqlite`); a MongoDB query, one that
+writes, or one with no connection is a `400 not_checked`. A plan the database can't make - a table that isn't there, a
+syntax error - is the check's `error`, with the database's message, not an error response. The route needs
+`queries.write`.
+
+## Generated queries
+
+> **Experimental**: new in 0.56 (a production test's 49 repository methods, written by hand); which queries a table
+> gets, their names, and how columns and parameters are typed may change before it graduates.
+
+Most of an application's data access is a table's list and its lookups by a key - a Spring Data repository's
+`findAll`, `findById`, `findByOwnerId`. The table already says what they are: its columns, its primary key, its
+indexes. **Generating** writes those queries from it, as a [configuration file](#configuration-as-code)'s `queries` -
+nothing is saved until you choose:
+
+~~~bash
+queryapigate generate-queries shop orders customers --names camel --out generated.yaml
+queryapigate config diff generated.yaml
+queryapigate config apply generated.yaml
+~~~
+
+~~~bash
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"tables": ["orders"], "names": "camel"}' http://localhost:8000/api/v1/connections/shop/generate-queries
+~~~
+
+~~~json
+{"queries": [
+  {"name": "orders_list", "connection_name": "shop", "description": "Every row of public.orders, a page at a time",
+   "sql": "SELECT \"id\", \"customer_id\" AS \"customerId\", \"created_at\" AS \"createdAt\" FROM \"public\".\"orders\"",
+   "keyset": ["\"id\""]},
+  {"name": "orders_by_customer_id", "connection_name": "shop",
+   "description": "The rows of public.orders by customer_id (index orders_customer_id_idx)",
+   "sql": "SELECT ... FROM \"public\".\"orders\" WHERE \"customer_id\" = :customerId",
+   "parameters": {"customerId": {"type": "int", "description": "public.orders.customer_id (integer)"}},
+   "keyset": ["\"id\""]}],
+ "notes": ["public.orders: no lookup by meta (index orders_meta_idx) - meta can't be a parameter (jsonb)"]}
+~~~
+
+For each table:
+
+- **`<table>_list`** - every column named (never `*`: a column added later doesn't change the API), paged by a cursor
+  on the primary key ([`keyset`](#cursor-pagination)), else on a unique index whose columns are never null. A table
+  with neither pages by offset, in no fixed order, and a note says so.
+- **`<table>_by_<columns>`** - one per index: the primary key, each unique index, then the others, each of the
+  index's columns an equality parameter. A unique lookup returns one row; the others page by the primary key too. Only
+  indexes make lookups, so each reads its index - a [plan check](#query-plan-checks) finds nothing to say. An index on
+  an expression, a partial index, or one on a column that can't be a parameter (JSON, binary, an array) is left out,
+  the last with a note.
+
+Each parameter is typed from its column: an integer (`min: 0` when unsigned), a float, a boolean (PostgreSQL's
+`boolean`, MySQL's `BIT(1)` and `TINYINT(1)`), text with its length as `max_length`, an enum column's values as
+`enum`, and a decimal, date, timestamp or UUID as text with a `pattern` - a bad value is a 400, not a database error -
+and an `example` a plan check can bind.
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `tables` | - | 1 to 100 table names, on the connection |
+| `names` | `column` | `camel`: each column under its camelCase name (`created_at AS "createdAt"`) and each parameter, as a JPA entity's JSON had them |
+| `prefix` | - | Before each query's name: `asset_` gives `asset_orders_list` - for two databases with the same table names |
+| `collection` | - | The collection the queries go in |
+| `schema` | the connection's | The tables' schema (PostgreSQL) or database (MySQL) |
+
+MySQL's `BIT(1)` and `TINYINT(1)` booleans are served as `1` and `0` - MySQL has no boolean type - and each such
+column's description says so. PostgreSQL, MySQL, MariaDB and SQLite; another connection type is a `400
+unsupported_operation`, a table that isn't there a `404 table_not_found`. The route needs `connections.read` - it
+reads the catalogue, as the schema browser does; saving what it made needs `queries.write`. The Console's
+**Connections** → **Generate** picks tables, shows the queries and saves the ones chosen as drafts, or downloads them
+as a file. [How-to 69](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/69-move-a-spring-data-repository.md)
+moves a repository end to end.
+
+## Spring Data repositories, imported
+
+> **Experimental**: new in 0.57 (the rest of a production test's repository methods - the ones a table's keys don't
+> make); which methods are imported, the SQL a derived name or a JPQL query becomes, the names and types of its
+> parameters, and the report may change before it graduates.
+
+[Generated queries](#generated-queries) start from the table. A repository says more than its table: the `@Query`s
+someone wrote, the `findBy...` names Spring Data turns into SQL, their order and their limits. **Importing** reads
+those from the Java source - repository interfaces and the entity classes they name, with no Java toolchain and
+nothing compiled - and writes each query method as a [configuration file](#configuration-as-code)'s `queries`.
+Nothing is saved until you choose:
+
+~~~bash
+queryapigate import-spring-repository shop src/main/java/com/acme --names camel --out imported.yaml
+queryapigate config diff imported.yaml
+queryapigate config apply imported.yaml
+~~~
+
+The command line reads `.java` files and folders (every `.java` file under them); the route takes the files' text:
+
+~~~bash
+jq -n --rawfile repo AssetRepository.java --rawfile entity Asset.java \
+  '{sources: [{name: "AssetRepository.java", text: $repo}, {name: "Asset.java", text: $entity}]}' |
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" -d @- \
+  http://localhost:8000/api/v1/connections/shop/import-spring-repository
+~~~
+
+~~~json
+{"queries": [
+  {"name": "asset_findByOwnerIdAndStatus", "connection_name": "shop",
+   "description": "Assets of one owner, by status. (AssetRepository.findByOwnerIdAndStatus)",
+   "sql": "SELECT \"id\", \"asset_code\", ... FROM \"asset\" WHERE \"owner_id\" = :ownerId AND \"status\" = :status",
+   "parameters": {"ownerId": {"type": "int", "description": "asset.owner_id (bigint)"},
+                  "status": {"type": "str", "enum": ["ACTIVE", "RETIRED"], "max_length": 16,
+                             "description": "asset.status (varchar(16))"}},
+   "keyset": ["\"id\""]},
+  {"name": "asset_codesOf", "connection_name": "shop", "description": "AssetRepository.codesOf",
+   "sql": "SELECT a.id, a.asset_code FROM asset a WHERE a.owner_id = :ownerId",
+   "parameters": {"ownerId": {"type": "int", "description": "asset.owner_id (bigint)"}}}],
+ "methods": [
+  {"repository": "AssetRepository", "method": "findByOwnerIdAndStatus",
+   "signature": "List<Asset> findByOwnerIdAndStatus(Long ownerId, AssetStatus status)", "kind": "derived",
+   "status": "imported", "query": "asset_findByOwnerIdAndStatus", "reason": null, "notes": [], "problems": []},
+  {"repository": "AssetRepository", "method": "codesOf", "signature": "List<Object[]> codesOf(Long ownerId)",
+   "kind": "native", "status": "imported", "query": "asset_codesOf", "reason": null, "notes": [], "problems": []},
+  {"repository": "AssetRepository", "method": "softDelete", "signature": "int softDelete(Long id)", "kind": "jpql",
+   "status": "skipped", "query": null, "reason": "it writes (@Modifying, INSERT/UPDATE/DELETE): ...",
+   "notes": [], "problems": []}],
+ "notes": ["The CRUD methods a repository inherits (findAll, findById, ...) are not imported: ..."]}
+~~~
+
+Every method of every repository (an interface extending `Repository`, `CrudRepository`, `JpaRepository` and their
+kin, or one with `@RepositoryDefinition`) has an entry in `methods`: `imported` with the query it became, or `skipped`
+with the `reason`. Its `kind` is `native`, `jpql`, `derived` or `other`. A query is named `<repository>_<method>` -
+`AssetRepository.findByStatus` is `asset_findByStatus` - and its description is the method's Javadoc, if it has one,
+and the method.
+
+What is imported:
+
+- **Native `@Query`s** (`nativeQuery = true`, or `@NativeQuery`), as written. `:name` and `?1` become parameters,
+  named by `@Param` or the Java parameter, and typed from the Java type. When the query reads one table and compares a
+  column with the marker (`owner_id = :ownerId`), the type comes from the column instead. `IN :ids` with a collection
+  becomes a list parameter. A query given as a constant (`value = Queries.BY_OWNER`), joined with `+`, or written as a
+  text block is read as Java would read it.
+- **Derived queries** - `findBy`, `readBy`, `getBy`, `queryBy`, `searchBy`, `streamBy`, `countBy`, `existsBy` - with
+  Spring Data JPA's keywords for a column: `Is`/`Equals`, `Not`, `LessThan`, `LessThanEqual`, `GreaterThan`,
+  `GreaterThanEqual`, `Before`, `After`, `Between`, `In`, `NotIn`, `IsNull`, `IsNotNull`, `True`, `False`, `Like`,
+  `NotLike`, `StartingWith`, `EndingWith`, `Containing`, `NotContaining`, `IgnoreCase` and `AllIgnoreCase`, `And`,
+  `Or`, `OrderBy...Asc/Desc`, `First`/`Top<n>` and `Distinct`. As in Spring, the caller's value for `StartingWith`,
+  `EndingWith` and `Containing` is text, never a pattern: `50%` finds `50%`, not everything starting with `50`.
+- **JPQL `@Query`s** that read one entity's columns: `SELECT a FROM Asset a WHERE a.x = :x AND (a.y > ?2 OR a.z IS
+  NULL) ORDER BY a.x DESC`, with `SELECT DISTINCT`, `SELECT COUNT(a)`, `SELECT a.x, a.y`, `LIKE`, `IN`, `BETWEEN`,
+  `IS [NOT] NULL` and `TRUE`/`FALSE`.
+
+The entity's table and columns come from its annotations - `@Entity(name)`, `@Table(name, schema)`, `@Column`,
+`@Id`, `@EmbeddedId`, `@Embedded` and `@AttributeOverride`, a `@ManyToOne` or `@OneToOne`'s join column (so
+`findByOwnerId` compares `owner_id`), `@Enumerated`, and the fields a `@MappedSuperclass` adds. A name with none is
+Spring Boot's physical naming (`assetCode` is `asset_code`); `naming: "standard"` keeps names as written, for an
+application that sets Hibernate's own strategy. An `@Enumerated(STRING)` parameter takes the enum's constants, an
+`ORDINAL` one their numbers.
+
+Rows come back as the entity's columns, named (never `*`), or a projection's: an interface of getters, a record, or a
+class with one constructor. A method returning many entities with no order of its own and no `First`/`Top` pages by a
+cursor on the `@Id` ([`keyset`](#cursor-pagination)). `countBy` returns one row, `count`; `existsBy` one row,
+`exists`. A `Pageable` or `Sort` parameter is dropped: QueryAPIGate pages every call itself, and the order is the
+method's - a caller can't choose another.
+
+What is skipped, with its reason - none of it guessed at:
+
+- Writes: `@Modifying`, a native or JPQL `INSERT`, `UPDATE` or `DELETE`, `deleteBy` and `removeBy`, and the CRUD
+  writes. A saved query can write
+  ([how-to 10](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/10-allow-a-saved-query-to-write-data.md)),
+  but the importer makes only reads.
+- Joins: a path through an association (`findByOwnerName`), a JPQL `JOIN`, a projection or return type that is
+  another entity, `IsEmpty` on a collection.
+- What runs as Java: SpEL (`#{...}`), a `default` or `static` method, a custom implementation's method, a dynamic
+  projection (`Class<T>`), an open projection (`@Value`), a `@Procedure` call, a named query.
+- JPQL beyond the subset: a function, a subquery, `GROUP BY`, `CASE`, `SELECT NEW`.
+- What QueryAPIGate reads differently: a bare `?` (number it `?1` or name it `:name`) and `{name}` in a native query.
+- The CRUD reads a repository inherits (`findAll`, `findById`): generate-queries makes those from the table's keys,
+  and a note says so.
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `sources` | - | 1 to 1000 `{"name", "text"}` objects: the repositories' and entities' Java source, each up to 2,000,000 characters |
+| `names` | `column` | `camel`: each column under its field's name (`asset_code AS "assetCode"`), as the entity's JSON had it |
+| `naming` | `spring` | `standard`: table and column names as written in the Java, not Spring Boot's `snake_case` |
+| `prefix` | - | Before each query's name: `legacy_` gives `legacy_asset_findByStatus` |
+| `collection` | - | The collection the queries go in |
+| `schema` | the connection's, or `@Table(schema)` | The tables' schema (PostgreSQL) or database (MySQL) |
+| `check` | `true` | `false`: don't look the tables up - types come from the Java alone |
+
+With `check`, each query's tables and columns are looked up in the connection's catalogue - read as the schema browser
+reads it; the imported SQL is never run - and a parameter compared with a column takes the column's type, its length
+as `max_length`, and an `ENUM` column's values. A table or column that isn't there is a `problem` on the method; the
+query is still made, for you to fix the mapping or the table. A catalogue that can't be read turns the check off with a
+note. A parameter is named as in the Java; one whose name QueryAPIGate reserves (`page`, `page_size`, `cursor`, ...) is
+renamed with a `Value` suffix, and the method's `notes` say so.
+
+On MySQL and MariaDB, a boolean field is compared with `1` and `0`, and `StartingWith`, `EndingWith` and
+`Containing` use `LOCATE` and `INSTR` rather than `LIKE`, so a `%` or `_` in the caller's value is only text.
+PostgreSQL, MySQL, MariaDB and SQLite; another connection type is a `400 unsupported_operation`. A file that can't be
+read as Java is left out with a note naming the file and line, and the methods that needed its types are skipped. The
+route needs `connections.read`, as generate-queries does; saving what it made needs `queries.write`.
+
 ## Client SDKs
 
 `/openapi.json` is a complete, valid OpenAPI 3.0 document (checked in CI against the official validator), so a typed
@@ -2524,7 +3298,9 @@ npx @openapitools/openapi-generator-cli generate \
 
 This is deliberately not something QueryAPIGate ships pre-generated: the spec already includes every saved query
 as its own typed `/q/<name>` endpoint (see [Run a saved query](#run-a-saved-query)), so a client generated against
-*your* server reflects *your* saved queries, not a generic snapshot.
+*your* server reflects *your* saved queries, not a generic snapshot. With [typed result columns](#typed-result-columns)
+its rows are typed too: one class or interface per query (`run_<name>_row`), a property per column - so a column
+renamed in a query fails to compile in the application that reads it, not in production.
 
 ## Errors
 
@@ -2550,6 +3326,20 @@ events` and MCP tool calls - has the same shape:
 - **MCP:** a tool error is `isError: true` with the message as text, as before, and `{"error", "code"}` (plus
   `retry_after` when rate limited) in `structuredContent`.
 
+**As RFC 9457 problem details.** A client that sends `Accept: application/problem+json` - by name, and preferred at
+least as much as `application/json` - gets each error of the main server as `application/problem+json`:
+
+~~~json
+{"type": "urn:queryapigate:error:query_not_found", "title": "Not Found", "status": 404,
+ "detail": "Saved query 'films' not found", "instance": "/q/films",
+ "code": "query_not_found", "request_id": "3f2a9c1d8b7e"}
+~~~
+
+`type` is the code as a URN - one per code - `title` the HTTP status's phrase, `detail` the message, `instance` the
+request's path. Every other field stays beside them (`code`, `request_id`, `retry_after`, `errors`, ...), except the
+database's own text, `detail` above, which is `cause` here: `detail` is RFC 9457's. Without the header, or with
+`*/*`, errors are as above. The data plane forwards such a call, so Python answers it.
+
 An error with no more specific code gets the one for its status: `invalid_request` (400), `unauthorized` (401),
 `forbidden` (403), `not_found` (404), `method_not_allowed` (405), `conflict` (409), `precondition_failed` (412),
 `payload_too_large` (413), `unsupported_media_type` (415), `rate_limited` (429), `internal_error` (500),
@@ -2560,7 +3350,10 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `invalid_body` | 400 | The request body isn't valid JSON, isn't an object, or has a field with a wrong value |
 | `unknown_field` | 400 | The body has a field this route doesn't take |
 | `invalid_name` | 400 | A query, key, role, collection or connection name with characters it can't have |
-| `invalid_paging` | 400 | `page`/`page_size` not a positive whole number, or `page_size` over `QUERYAPIGATE_MAX_PAGE_SIZE` |
+| `invalid_paging` | 400 | `page`/`page_size` not a positive whole number, or `page_size` over `QUERYAPIGATE_MAX_PAGE_SIZE` - or `cursor` and `page` together |
+| `invalid_cursor` | 400 | `cursor` isn't one this query gave - from another query, or from before its keyset changed |
+| `cursor_unavailable` | 400 | A cursor on a query whose keyset column is masked for the caller - page it with `page` |
+| `invalid_idempotency_key` | 400 | `Idempotency-Key` isn't 1 to 255 visible ASCII characters |
 | `invalid_version` | 400 | A run's `version` isn't a whole number |
 | `invalid_format` | 400 | An unsupported `format` |
 | `invalid_timeout` | 400 | `timeout` isn't a positive number of seconds |
@@ -2586,6 +3379,7 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `unsupported_operation` | 400 | The operation isn't available for this database type (listing databases, schema, DDL) |
 | `wrong_connection_type` | 400 | A Mongo call on a SQL connection |
 | `invalid_watermark` | 400 | An export's incremental column isn't in the result, or holds values that can't be compared |
+| `not_checked` | 400 | `POST /api/v1/queries/{name}/versions/{version}/plan` (experimental): a MongoDB query, one with no connection, or one that writes - its plan isn't checked |
 | `unauthorized` | 401 | Missing or wrong `X-API-Key` or bearer token |
 | `insufficient_scope` | 403 | On the MCP server: a valid access token that doesn't carry `QUERYAPIGATE_MCP_SCOPE` |
 | `admin_only` | 403 | Only an administrator may do this (manage the server, query or browse another database) |
@@ -2614,6 +3408,7 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `version_not_found` | 404 | No such version - or a draft, to a key that can't see drafts |
 | `not_published` | 404 | The query has no published version |
 | `connection_not_found` | 404 | No such connection |
+| `table_not_found` | 404 | `POST /api/v1/connections/{name}/generate-queries` (experimental): no such table on the connection |
 | `cdc_source_not_found` | 404 | `POST /ingest/cdc/<source>` (experimental): no such CDC source, or the request isn't signed with its secret - the two aren't told apart |
 | `cdc_source_exists` | 409 | `POST /api/v1/cdc-sources` (experimental): a CDC source has that name here, or `QUERYAPIGATE_CDC_SOURCES` has one it would hide |
 | `cdc_source_managed` | 409 | The CDC source comes from `QUERYAPIGATE_CDC_SOURCES`: change it there |
@@ -2655,13 +3450,33 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `own_write` | 403 | Approving or rejecting a write asked for under your own name - another approver must |
 | `too_many_pending_writes` | 429 | An agent has 100 writes waiting for approval already |
 | `idempotency_conflict` | 409 | An insert's idempotency key was used before with other arguments |
+| `idempotency_in_progress` | 409 | A write with this `Idempotency-Key` is still running; retry when it finishes (`Retry-After: 1`) |
+| `idempotency_response_not_kept` | 409 | This `Idempotency-Key`'s write already ran, and its answer was too large to keep |
+| `query_sunset` | 410 | The saved query's `sunset` has come: it no longer answers. The message names its successor, if it has one |
 | `too_many_rows_affected` | 409 | An agent's write would have changed more rows than its query's `max_affected_rows` - rolled back, nothing changed |
 | `last_owner` | 409 | The change would leave no active owner while `QUERYAPIGATE_API_KEY` isn't set |
 | `examples_conflict` | 409 | Loading the examples would overwrite things that aren't examples |
 | `precondition_failed` | 412 | `If-Match` names a version of the resource that is no longer current |
+| `idempotency_key_reused` | 422 | This `Idempotency-Key` was used with another request - a new write needs a new key |
 | `rate_limited` | 429 | Over `QUERYAPIGATE_RATE_LIMIT` or the key's own `rate_limit`; retry after `retry_after` seconds |
 | `quota_exceeded` | 429 | The caller's usage quota for this period is used up; `quota` says which (`calls`, `rows`), `resets_at` when it resets |
 | `too_many_concurrent` | 429 | The caller already has `max_concurrent` queries running; retry when one finishes (`Retry-After: 1`) |
+| `query_rate_limited` | 429 | The saved query's own `rate_limit` is spent, across every caller; retry after `retry_after` seconds |
+| `not_described` | - | Never answered: why a version couldn't be described, kept in its `result_columns.error` |
+| `result_shape_changed` | 500 | An export's value doesn't fit its column's described type: the query's result has changed shape - describe it again |
+| `query_busy` | 429 | The saved query already has its own `max_concurrent` runs in progress, across every caller; retry when one finishes (`Retry-After: 1`) |
+| `query_share` | 503 | The saved query is slow right now and already holds its share of this server process's request threads (`QUERYAPIGATE_QUERY_SHARE`); retry when one of its runs finishes (`Retry-After: 1`) |
+| `jobs_disabled`, `webhooks_disabled` | 404 | [Async jobs](#async-jobs) are off on this server (`QUERYAPIGATE_JOBS`); a webhook's test send while [webhooks](#webhooks) are off (`QUERYAPIGATE_WEBHOOKS`) - they can be set up, and wait |
+| `too_many_jobs` | 429 | The caller already has `QUERYAPIGATE_JOB_MAX_QUEUED` jobs queued or running; retry when one ends |
+| `job_not_found` | 404 | No such job - or it's another caller's |
+| `job_not_succeeded` | 409 | The job has no result: it is still queued or running, failed or was cancelled (`job_status` says which) |
+| `job_result_expired` | 410 | The job's result was kept `QUERYAPIGATE_JOB_RETENTION_HOURS` and is gone: run it again |
+| `job_finished` | 409 | Cancelling a job that already ended (`job_status` says how) |
+| `job_timeout`, `job_interrupted`, `job_result_too_large` | - | Never answered: a failed job's `error.code` - it ran past `QUERYAPIGATE_JOB_TIMEOUT`; its server process stopped while it ran (a write, or a read for the second time); its result was over `QUERYAPIGATE_JOB_RESULT_MAX_BYTES` |
+| `webhook_not_found`, `webhook_exists` | 404, 409 | No webhook of that name; one of that name already exists |
+| `invalid_url` | 400 | A webhook's URL isn't `https://host/path` (or `http://localhost` with `QUERYAPIGATE_WEBHOOK_ALLOW_HTTP=1`), or holds credentials or a fragment |
+| `webhook_target_refused` | 400 | A webhook's host resolves to an address that isn't public, and isn't in `QUERYAPIGATE_WEBHOOK_ALLOWED_HOSTS` |
+| `webhook_rotation_pending` | 409 | The webhook's previous secret is still in its grace period: end it (`DELETE .../previous`) before rotating again |
 | `query_failed` | 500 | The database rejected the query (`detail` has why, where shown) |
 | `driver_missing` | 500 | The database driver isn't installed on the server, or is too old (DuckDB before 1.2) |
 | `connection_misconfigured` | 400, 500 | The connection's settings are incomplete (no database file, a missing environment variable, JDBC fields) |

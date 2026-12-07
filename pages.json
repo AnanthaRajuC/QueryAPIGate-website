@@ -760,6 +760,39 @@
   "url": "Guide.dc.html?g=67-push-new-results-when-the-data-changes"
  },
  {
+  "key": "g=68-generate-a-typed-client",
+  "title": "Guide 68: Generate a typed client from your saved queries",
+  "kind": "how-to",
+  "cat": "Queries",
+  "md": "how-to/68-generate-a-typed-client.md",
+  "url": "Guide.dc.html?g=68-generate-a-typed-client"
+ },
+ {
+  "key": "g=69-move-a-spring-data-repository",
+  "title": "Guide 69: Move a Spring Data repository onto saved queries",
+  "kind": "how-to",
+  "cat": "Queries",
+  "md": "how-to/69-move-a-spring-data-repository.md",
+  "url": "Guide.dc.html?g=69-move-a-spring-data-repository"
+ },
+ {
+  "key": "g=70-run-a-slow-query-as-a-job",
+  "title": "Guide 70: Run a slow query as a job, and have your backend told when it's done",
+  "kind": "how-to",
+  "cat": "Events & exports",
+  "md": "how-to/70-run-a-slow-query-as-a-job.md",
+  "url": "Guide.dc.html?g=70-run-a-slow-query-as-a-job"
+ },
+ {
+  "key": "p=the-data-plane-is-stable",
+  "title": "The data plane is stable. Here is what that promises.",
+  "kind": "blog",
+  "cat": "Release",
+  "md": "blog/the-data-plane-is-stable.md",
+  "url": "Guide.dc.html?p=the-data-plane-is-stable",
+  "date": "2026-12-06"
+ },
+ {
   "key": "p=pushed-when-the-data-changes",
   "title": "Pushed when the data changes",
   "kind": "blog",
