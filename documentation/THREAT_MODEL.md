@@ -348,7 +348,8 @@ This is the part worth being the most precise about, because it's also the part 
   default - because each connection's configuration is locked as it opens (`enable_external_access = false`, the
   allowed paths, `lock_configuration`): no SQL can reach another file, URL or extension, or change the setting back.
   Object-storage prefixes are a second lock behind the credentials' own permissions, since an S3-compatible server
-  could resolve `..` in a key; web addresses must name files for the same reason.
+  could resolve `..` in a key; web addresses must name files for the same reason. DuckDB also lets a connection read
+  the folder it spills to, so each in-memory one has its own, inside a folder only the server's user can open.
 - **A local-folder destination is off unless the operator turns it on** (`QUERYAPIGATE_EXPORT_DIRS`), can only be a
   folder inside one listed there, and is never the server's home - so an administrator can't write a file over the
   store, or anywhere else the process can reach, through an export. Object-storage destinations need no such list: the
@@ -361,6 +362,10 @@ This is the part worth being the most precise about, because it's also the part 
   every file-backed type, where it would be a path past these checks (`engine.with_database()`). Before the 2026-11-20
   review of the workspace boundary it wasn't: any role that runs ad-hoc SQL could read the store through a SQLite
   connection, and with writes on make itself an owner.
+- **A secret in a connection's other fields is hidden too** - a JDBC URL's password, a MongoDB URI's, an option
+  named for one (`connsecrets.py`). Up to 0.58 only `password` was: any administrator role, viewers included, could read
+  the rest from `GET /api/v1/connections/{name}`, and it was kept in the audit log, whose entries from then still hold
+  it. It's recognised by its shape, so a secret under a name no rule knows is shown: `password` is the field for it.
 - **A `${VAR}` reference can't name one of the server's own `QUERYAPIGATE_*` settings** in a connection or
   destination - otherwise an administrator could carry the admin key or secret key out in a password sent to a host
   of theirs. **Nor a credential the server itself may run with** - `AWS_*`, `AZURE_*`, `ARM_*`, `GOOGLE_*`, `GCP_*`,
