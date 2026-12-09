@@ -683,13 +683,15 @@ one collection cannot coexist.
 
 **Moving a query.** `PATCH /api/v1/queries/<name>` (admin only) with `{"collection": "reporting"}`, or
 `{"collection": null}` to take it out of any. A new query can also be created into one with `collection` in
-[`POST /api/v1/queries`](#save-a-query). The audit log records exactly who is affected - a `move_query` entry with
-the keys that gained and lost access - and the admin UI shows the same before you confirm a move:
+[`POST /api/v1/queries`](#save-a-query). Either way, if a key or role would gain the query, it takes `access.write` (an
+owner or admin); a developer gets `403 role_forbidden`, naming who would gain it. The audit log records exactly who is
+affected - a `move_query` entry with the keys and roles that gained and lost access, or a `save_query` entry with those
+that gained it - and the admin UI shows the same before you confirm:
 
 ~~~json
 {"action": "move_query", "target": "top_rented_films",
  "changes": {"collection": {"from": null, "to": "reporting"}, "keys_gaining_access": ["acme-corp"],
-             "keys_losing_access": []}}
+             "keys_losing_access": [], "roles_gaining_access": [], "roles_losing_access": []}}
 ~~~
 
 **Listing.** `GET /api/v1/collections` (admin only) returns every collection with its queries and the keys and roles
@@ -1948,11 +1950,18 @@ observe - the Console's Metrics screen. Set it wherever the server is reachable 
 keys, queries and connections. The Helm chart sets one (`metricsAuth`). Administrators are counted under one `admin`
 label, and signed-in users under one `jwt`, so no person's name is a label.
 
+- `process_start_time_seconds` - when this process started, in seconds since the Unix epoch: the name Prometheus
+  dashboards expect, so `time() - process_start_time_seconds` is its uptime.
 - `queryapigate_requests_total` - HTTP requests by method, endpoint, status and the calling key's name.
   `queryapigate_request_duration_seconds` - the same latency, by method and endpoint only (not by key, to keep
   the bucketed output from growing with the number of keys).
 - `queryapigate_queries_total` - SQL queries by connection, dialect, status (`success`/`error`) and the calling
   key's name. `queryapigate_query_duration_seconds` - the same latency, by connection and dialect only.
+- `queryapigate_saved_query_calls_total` - calls of a saved query by query and HTTP status: through `/q/<name>`,
+  answered by the server or a data plane, run or from the cache, and as an MCP tool. A call counts once the query is
+  found, so a name a caller makes up never becomes a label; one refused before that (no key, the client's or key's
+  rate limit) counts only in `queryapigate_requests_total`. One series per saved query and status. The Console's
+  Home draws its traffic by API from it.
 - `queryapigate_rows_returned_total` - total rows actually returned, by connection, dialect and the calling
   key's name: the trimmed page for a paged query, or however many rows made it out of a streaming export
   before it finished or failed partway through (a partial count on failure is still counted - that data
@@ -2527,7 +2536,7 @@ removes them. **Delivery -> Jobs** lists the workspace's jobs for a role with `j
 > process.
 
 `GET /api/v1/alerts` (admin only) lists what needs attention now, most severe first. The Console shows the same
-list on its Alerts screen, as a count on the bell in its header, and in the health line under Home's title. Every alert is a live
+list on its Alerts screen, as a count on the bell in its header, and in the sentence under Home's title. Every alert is a live
 condition, worked out afresh on each request - nothing is stored, and an alert disappears by itself once its cause
 does (a key extended, a connection fixed, a query sped up).
 
