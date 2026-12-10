@@ -3413,11 +3413,13 @@ label, and signed-in users under one `jwt`, so no person's name is a label.
   the bucketed output from growing with the number of keys).
 - `queryapigate_queries_total` - SQL queries by connection, dialect, status (`success`/`error`) and the calling
   key's name. `queryapigate_query_duration_seconds` - the same latency, by connection and dialect only.
-- `queryapigate_saved_query_calls_total` - calls of a saved query by query and HTTP status: through `/q/<name>`,
-  answered by the server or a data plane, run or from the cache, and as an MCP tool. A call counts once the query is
-  found, so a name a caller makes up never becomes a label; one refused before that (no key, the client's or key's
-  rate limit) counts only in `queryapigate_requests_total`. One series per saved query and status. The Console's
-  Home draws its traffic by API from it.
+- `queryapigate_saved_query_calls_total` - calls of a saved query by query, HTTP status and what its response cache
+  did: through `/q/<name>`, answered by the server or a data plane, and as an MCP tool. `cache` is `hit` (answered
+  from the cache, the database not asked), `miss` (the database asked and the answer kept) or `none` (not cached -
+  an MCP tool call is never cached). A call counts once the query is found, so a name a caller makes up never becomes
+  a label; one refused before that (no key, the client's or key's rate limit) counts only in
+  `queryapigate_requests_total`. One series per saved query, status and cache result. The Console's Home and a
+  query's Flow tab draw their traffic and cache hit rates from it.
 - `queryapigate_rows_returned_total` - total rows actually returned, by connection, dialect and the calling
   key's name: the trimmed page for a paged query, or however many rows made it out of a streaming export
   before it finished or failed partway through (a partial count on failure is still counted - that data
@@ -4005,7 +4007,8 @@ does (a key extended, a connection fixed, a query sped up).
 ~~~
 
 `id` (kind and subject) stays the same while the condition holds, so a client can remember which alerts it has
-already reported or dismissed. `target` names what to fix: a `key`, `query`, `connection`, or a `settings` section.
+already reported or dismissed. `target` names what to fix: a `key`, `query`, `connection`, `export`, `webhook`,
+`agent`, the `approvals` waiting, the `audit` log, or a `settings` section.
 
 | Kind | Severity | When |
 |------|----------|------|
@@ -5750,7 +5753,7 @@ SQL editor, the demo video and the architecture.
 <p align="center">
   <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/home.png">
     <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/home.png"
-         alt="Home: a banner under the title naming the most pressing alert and how many calls failed in the last 5 minutes; six live tiles (requests a second, errors, latency p95, rate limited, served from cache, active queries with the pool under it); a data flow from callers through the gateway to the busiest APIs and their connections, with dots travelling the lines; throughput and latency charts over the last 2 minutes; the busiest APIs beside the server's health; links with counts to connections, APIs, API keys and roles; the latest requests, with the keys near their rate limits and recent activity beside them" width="820">
+         alt="Home: a banner under the title naming the most pressing alert and how many calls failed in the last 5 minutes; seven live tiles (requests a second, errors, latency p95, rate limited, served from cache, active queries with the pool under it, and the server's uptime with when it started); a data flow from callers through the gateway to the busiest APIs, the response cache of those that are cached, with its hit share, and the databases they read, each with its engine and queries a second, with dots travelling the lines; throughput and latency charts over the last 2 minutes; the busiest APIs beside the server's health; links with counts to connections, APIs, API keys and roles; the latest requests, with the keys near their rate limits and recent activity beside them" width="820">
   </a>
   <br>
   <sub>Home, live: its health in a sentence, the traffic as it comes in - rates, a data flow and charts - the busiest APIs, the server's health, what is configured, and the latest requests, with the keys near their limits beside them.</sub>
@@ -5847,15 +5850,15 @@ SQL editor, the demo video and the architecture.
 <tr>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow.png" alt="A saved query's Flow tab in full view: a card per lane, left to right - its roles, with a dashed line to each key made from them and a solid one to signed-in users; who calls it (API keys, signed-in users, an agent, administrators), each with its runs in the last 24 hours; its REST endpoint and MCP tool with theirs; what applies on the way, green when on and dashed when off (authentication, rate limits, IP allow-list, masking, cache); the API itself with its runs and p95; the connection it reads, and the tables, each joined to the database it's in; and, as runs come in, dots travelling the lines from caller to database, a red one for a run that failed">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow.png" alt="A saved query's Flow tab in full view: a card per lane, left to right - its roles, with a dashed line to each key made from them and a solid one to signed-in users; who calls it (API keys, signed-in users, an agent, administrators), each with its runs in the last 24 hours; its REST endpoint and MCP tool with theirs; what applies on the way, green when on and dashed when off (authentication, rate limits, IP allow-list, masking); the API itself with its runs and p95; its response cache, with its hit share; the database it reads, and the tables, each joined to the database it's in; and, as runs come in, dots travelling the lines from caller to database, a red one for a run that failed">
 </a>
 <br><sub>A query's Flow, in full view: everything the API touches, from the roles and keys that can call it to the tables it reads - with the last 24 hours on every box, and its runs live along the lines</sub>
 </td>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog.png" alt="API Catalog: every saved query as a row of one wide table - identifier, status, description, tags, collection and who it is granted to, and more columns to the right - with a search box, a Columns chooser and Download CSV, and a summary row under the columns">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog.png" alt="API Catalog: every saved query as a row of one wide table - identifier, status, description, tags, collection and who it is granted to, and more columns to the right - with a search box, a Columns chooser, Download CSV and Download JSON, and a summary row under the columns">
 </a>
-<br><sub>API Catalog: every API in one searchable table, with the columns you choose and a CSV of what is shown</sub>
+<br><sub>API Catalog: every API in one searchable table, with the columns you choose and a CSV or JSON of what is shown</sub>
 </td>
 </tr>
 </table>
@@ -5904,7 +5907,7 @@ SQL editor, the demo video and the architecture.
 <tr>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/alerts.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/alerts.png" alt="Alerts screen with a tab per check - key expiry, unused keys, failing connections, query errors, slow queries, rate limits, open access and run history - listing a critical failing connection and warnings for an expiring key, a key over its rate limit and a failing query, each with what to do and a link to fix it">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/alerts.png" alt="Alerts screen with a tab per check - key expiry, unused keys, failing connections, query errors, slow queries, rate limits, delivery, agents, sign-in, open access, audit log, secrets, instances and run history - listing a critical failing connection and warnings for the shared admin key being used, an expiring key, keys over their rate limit, a failing query and a write awaiting approval, each with what to do and a link to fix it">
 </a>
 <br><sub>Alerts: failing connections, expiring keys, failing or slow queries, rate limits being hit - each with what to do, clearing by itself once fixed</sub>
 </td>
@@ -5927,7 +5930,7 @@ SQL editor, the demo video and the architecture.
 <tr>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/integrations.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/integrations.png" alt="Integrations, Data sources tab: a card per database in its brand colours - PostgreSQL, MySQL and MariaDB, MongoDB, ClickHouse, SQLite, DuckDB, Trino, H2 and JDBC - each with the connections already made to it, Add another or Connect, and a guide; tabs above for what is connected, connecting an app, AI agents, events, sign-in and scale">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/integrations.png" alt="Integrations, Data sources tab: a card per database in its brand colours - PostgreSQL, MySQL and MariaDB, MongoDB, ClickHouse, SQLite, DuckDB, Trino, H2 and JDBC - each with the connections already made to it, Add another or Connect, and a guide; tabs above for what is connected, connecting an app, AI agents, events, sign-in, scale and monitoring">
 </a>
 <br><sub>Integrations: what the gateway is connected to and what it can be, each with a form that writes the settings and a guide</sub>
 </td>
@@ -12813,10 +12816,11 @@ and a schema browser: [Connect to Trino](61-connect-to-trino.md) (experimental).
 ## Two ways to add a connection
 
 **Admin UI**: open **<http://127.0.0.1:5000/console>**, go to **Data** in the sidebar (it opens on its **Connections** tab),
-click **New connection**, fill in the form, **Test connection**, then **Create**. **Integrations**, also in the sidebar,
-opens the same form filled in for the database you pick.
+click **New connection**. It opens a screen of its own: the form in sections - the connection, where it is, how it
+signs in - with a summary beside it, **Test connection** and **Create** under it. Fill it in, test it, then create it.
+**Integrations**, also in the sidebar, opens the same form filled in for the database you pick.
 
-[![The New connection form open beside the Connections list: name orders, database type postgres, host orders-db.internal, port 5432, user reporting, a password field, default database orders, a Load databases button, an Active checkbox, Test connection, and Cancel and Create buttons](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-02-new-connection.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-02-new-connection.png)
+[![The New connection screen: name orders, database type postgres, host orders-db.internal, port 5432 and default database orders in its sections; beside them the summary - the address orders-db.internal:5432, user reporting, no password yet - with a caution that it hasn't been tested, Test connection, and Cancel and Create](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-02-new-connection.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-02-new-connection.png)
 
 *New connection, filled in for a PostgreSQL database - Test connection before Create.*
 
@@ -14534,7 +14538,14 @@ curl -X POST http://127.0.0.1:5000/api/v1/roles -H 'X-API-Key: demo-key' -H 'Con
 
 (`orders_by_status` is the query from [Give an external partner access to one query](14-give-a-partner-one-query-only.md).)
 
-In the Console: **Access → Roles → New role**.
+In the Console: **Access → Roles → New role** opens a screen of its own (`/roles/new`). The grants are in sections -
+what it can reach, writes and tables, masking, limits, network - with a summary beside them of what keys made from
+it will be able to do, and **Create role** under it. Editing a role later opens in a side panel.
+
+[![The New role screen: its Role section with the name partner, then what it can reach; the summary beside the form lists its connections, saved queries, a rate limit of 100/minute and the addresses it may call from, a caution that it reaches every connection, and Create role under it](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)
+
+*Access → Roles → New role.*
+
 
 [![The Roles screen: each role's scope, access, rate limit, the keys created from it and a 30-day activity sparkline, with a New key from this action per row](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/roles.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/roles.png)
 
@@ -15242,12 +15253,13 @@ For the whole picture, use the Access map, or reason it out from `GET /api/v1/ap
 
 ## One key: what can it reach?
 
-In the Console, **Access → API keys → (the key) → Details** is the key-centric view: the saved queries (APIs) it can
-reach and how each is granted, the connections and tables behind them, its limits and masking, and its full run
-history - clicking a query there opens its SQL. Each key on the list also carries a 30-day activity sparkline (and so
+In the Console, **Access → API keys → (the key) → Details** is the key-centric view. Its limits are at the top, and
+below them a tab each for the saved queries (APIs) it can reach and how each is granted, the databases it reaches,
+the tables and masking that apply, and its run history, which you can filter by query, result and time. Clicking a
+query on the APIs tab opens its SQL. Each key on the list also carries a 30-day activity sparkline (and so
 does each API, connection, cached query and MCP tool), so "granted but never used" shows at a glance.
 
-[![The Details page of the key acme-corp: created from role example-partner, its status, expiry, rate limit and limits; the two APIs it can reach through the examples-partner collection with activity sparklines; the examples connection, reached by saved query only; no table allow-list; and its usage history](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-21-key-details.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-21-key-details.png)
+[![The Details page of the key acme-corp: created from role example-partner, its status, expiry, rate limit and limits; below them four tabs - APIs, Databases, Tables and Usage history - open on the APIs tab: the two APIs it can reach through the examples-partner collection, with activity sparklines](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-21-key-details.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-21-key-details.png)
 
 *A key's Details - what it reaches, how, and what it did.*
 
@@ -21113,6 +21125,11 @@ curl -X PUT http://127.0.0.1:5000/api/v1/workspaces/payments/members/bea -H 'X-A
 # {"admin":"bea","role":"owner","created_at":"2026-10-16 20:16:58","added_by":"admin"}
 ```
 
+Or in the Console: open payments under **Access → Workspaces**, then pick bea and a role under **Add member**. The
+list holds the administrators who aren't members yet; ones with a server-wide role are listed apart, as they reach
+every workspace already. A workspace's own owner can't list the server's administrators, so they type the name
+instead - and the server refuses a name that isn't an administrator.
+
 Issue her a token as in [guide 43](43-give-your-team-their-own-admin-access.md) (`POST /api/v1/administrators/bea/tokens`).
 A role in a workspace is the same four roles, for that workspace only - an owner there manages its members, but not
 the server's administrators, settings or other workspaces.
@@ -21415,14 +21432,16 @@ thing on the screen, because it points at access you can take away. Hover any sp
 On **Access → API keys**, each row has a **Details** link. It opens a page built entirely from that key's own
 activity:
 
-[![A key's Details page: its limits, the APIs and connections it reaches with their sparklines, and its usage history](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-21-key-details.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-21-key-details.png)
+[![A key's Details page: its limits, then tabs for the APIs, databases and tables it reaches and its usage history, open on the APIs with their sparklines](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-21-key-details.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-21-key-details.png)
 
 *A key's Details.*
 
-- the saved queries (APIs) it can reach, and how each is granted;
-- the connections and tables behind them, its limits and masking;
-- **last used**, and its full **run history** - every call, with when, what, rows, duration and result;
-- a per-API sparkline, scoped to this key, so you can see which of its granted APIs it actually calls.
+- at the top, its limits and when it was **last used**;
+- **APIs it can reach**: the saved queries, how each is granted, and a per-API sparkline scoped to this key, so you
+  can see which of its granted APIs it actually calls;
+- **Databases it can reach** and **Tables it can reach**: the connections and tables behind them, and its masking;
+- **Usage history**: every call, with when, what, rows, duration and result. Filter it to one saved query or to
+  ad-hoc SQL, to the calls that failed, or to the last hour, day, week or month.
 
 Clicking a query there opens its SQL. This is the fastest way to answer "what has this partner's key been doing?"
 
@@ -22278,7 +22297,9 @@ stream opens.
 
 Each Debezium Server that reports changes is a *CDC source*: a name, the connection its changes belong to, and a
 secret it signs its posts with. In the Console, open **Data -> CDC sources** and press **New CDC source**: name `shop`,
-connection `shop`, server name `shop` (Debezium's `topic.prefix`, so posts from any other server are refused). Or:
+connection `shop`, server name `shop` (Debezium's `topic.prefix`, so posts from any other server are refused). The
+screen shows the sink lines Debezium Server will take as you type; **Create** then shows the secret, once, with those
+lines to copy. Or:
 
 ```bash
 curl -s -X POST localhost:5000/api/v1/cdc-sources -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
