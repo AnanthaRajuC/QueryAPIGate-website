@@ -30,7 +30,7 @@ called `examples`.
 | `queryapigate examples status` | Say whether they are loaded (`Loaded`, `Partly loaded`, or `Not loaded`). |
 | `QUERYAPIGATE_LOAD_EXAMPLES=yes` | Load them at server start - for a container (`docker run -e QUERYAPIGATE_LOAD_EXAMPLES=yes -v qag:/data ...`). Idempotent across restarts. Unset, or `no`, leaves things as they are: it never removes anything - use `unload`. |
 | Admin UI | Once loaded, API Repository in the `default` workspace shows an "Example data is loaded" line with **Remove examples** (and **Finish loading** after an interrupted load). Loading itself is the command above, the variable below or the API. |
-| `POST` / `DELETE` / `GET /api/v1/examples` | The same, over [HTTP](API.md#example-apis). Loading and removing take a server-wide **owner** (the shared key is one): they make and remove administrators. |
+| `POST` / `DELETE` / `GET /api/v1/examples` | The same, over [HTTP](API.md#example-apis). Loading and removing take a server-wide **owner** (the shared key is one): they make and remove administrators. Reading their status takes a server-wide role. |
 
 Everything installed is **marked `example`** (`"example": true` on each query, role, key and connection; the example
 workspace and its administrators are marked by being made by `queryapigate-examples`, a name no administrator may
@@ -157,7 +157,7 @@ Granting a second collection to any role - yours or this one - works the same wa
 
 ## 6. A team's own workspace: `example-stores`
 
-A server with several teams on it gives each a [workspace](adr/0023-workspaces.md) (experimental): its own
+A server with several teams on it gives each a [workspace](adr/0023-workspaces.md): its own
 connections, saved queries, keys and roles, and members who administer it and nothing else. The examples load one -
 the store operations team's - so you can see that without setting it up:
 
@@ -178,8 +178,7 @@ curl 'http://127.0.0.1:5000/api/v1/queries'                        -H 'X-API-Key
 ~~~
 
 A key acts in its own workspace, so the `example-stores` key needs no `/w/...` in the path; an administrator names
-the workspace (`/w/example-stores/...`), as the Console does for them. Loading the examples is what turns
-workspaces on, so the server logs that this experimental feature is in use. The examples themselves are the
+the workspace (`/w/example-stores/...`), as the Console does for them. The examples themselves are the
 server's, not a workspace's: `/api/v1/examples` loads, removes and reports `default`'s examples and this workspace
 together, whichever workspace it's asked from.
 
@@ -197,7 +196,7 @@ history and audit entries still name it - but a later `load` brings the examples
   `payment.rental_id`/`staff_id`, `staff.store_id` and `address.customer_id` are all real foreign keys, not just
   similarly-named columns. `category` has a primary key and no foreign key into it from anywhere - a deliberate
   contrast, a plain lookup table rather than something joined into the example queries.
-- **Query flow diagram** (API Repository → `example_all_rentals` → Access tab): a real node-link diagram of all
+- **Query flow diagram** (API Repository → `example_all_rentals` → Access → Query flow): a real node-link diagram of all
   six tables and five joins that query's SQL actually touches (`rental` → `film`/`customer`/`payment` →
   `staff` → `store`), built from real SQL parsing, not a text-search guess.
 - **Table-scoped autocomplete**: in the API Designer against the `examples` connection, type `r.` or `f.` after

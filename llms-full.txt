@@ -116,6 +116,12 @@ QUERYAPIGATE_REDIS_URL=redis://localhost:6379/0 queryapigate serve
 If Redis is briefly unreachable, a cached response is simply treated as a miss - the query still runs
 against the real database, it's just not served from cache for that one request.
 
+The Console names what the URL reaches. Settings' **Cache backend** row says which server answers, from its
+`INFO`: `Valkey 8.1.12 (redis://cache.internal:6379/0)`, for example, with the password redacted. If nothing
+answers, the row ends in `not reachable now`. **Integrations → Data sources → Cache** has a card for each server
+that is tested: Redis, Valkey, Dragonfly and Garnet. Each card builds the `.env` line for an instance you already
+run, and the card of the server the URL reaches is marked as set.
+
 The same `QUERYAPIGATE_REDIS_URL` also shares **rate limits**: the server-wide limit per client address and every
 key's own `rate_limit` are counted in Redis, so several instances (and `queryapigate mcp`/`events`) enforce one
 budget, not one each. If Redis fails a check, that process counts on its own for a few seconds before trying Redis
@@ -339,7 +345,7 @@ nothing that isn't listed here.
 | `QUERYAPIGATE_JWT_ISSUER`, `QUERYAPIGATE_JWT_AUDIENCE` | unset | What a signed-in user's token must name. |
 | `QUERYAPIGATE_JWT_ALGORITHMS` | `RS256` with a JWKS URL, else `HS256` | The algorithms accepted, comma-separated. |
 | `QUERYAPIGATE_JWT_USER_CLAIM` | `sub` | The claim naming the user. |
-| `QUERYAPIGATE_JWT_WORKSPACE_CLAIM` | unset | The claim naming the user's workspace (experimental, with workspaces). |
+| `QUERYAPIGATE_JWT_WORKSPACE_CLAIM` | unset | The claim naming the user's [workspace](API.md#workspaces). |
 | `QUERYAPIGATE_SSO_GROUPS_CLAIM` | `groups` | The ID token's claim listing the groups roles are mapped from. |
 | `QUERYAPIGATE_SSO_ALLOWED_DOMAINS`, `QUERYAPIGATE_SSO_DEFAULT_ROLE` | unset | For providers whose tokens carry no groups: verified emails at these domains get this role. |
 | `QUERYAPIGATE_SSO_SESSION_HOURS` | `8` | How long a Console session lasts. |
@@ -754,9 +760,11 @@ in front in **session** pooling mode: the store's transactions take advisory loc
 break.
 
 **Which instances are running.** `GET /api/v1/instances` (admin key) lists every process using the store - role,
-host, version, whether it shares rate limits through Redis - seen in the last 90 seconds; each refreshes itself as it
-serves requests and health checks. Two **Alerts** watch it: several instances without Redis
-(`instances_not_shared`), and instances on different versions (`instances_versions_differ`), expected only during a
+host, version, whether it shares rate limits through Redis and which cache server it uses - seen in the last 90
+seconds; each refreshes itself as it serves requests and health checks. The Console shows every instance's cache
+server together under **Integrations → Connected** and **Data sources → Cache**. Three **Alerts** watch it: several
+instances without Redis (`instances_not_shared`), instances pointed at different cache servers
+(`instances_cache_differs`), and instances on different versions (`instances_versions_differ`), expected only during a
 rolling upgrade.
 
 ## 9. Live events for many clients (optional)
@@ -837,7 +845,8 @@ How many threads, and how much CPU to give each container:
 
 **What stays per instance:** `/metrics` (scrape each instance; the bundled dashboard sums them), the Console's Metrics
 screen, and the main server's own `GET /events` (use `queryapigate events`). `GET /api/v1/instances` lists the
-instances; an `instances_not_shared` alert means some of them run without Redis.
+instances; an `instances_not_shared` alert means some of them run without Redis, and `instances_cache_differs` that
+they point at different ones.
 
 **Several instances without a PostgreSQL store** - each with its own SQLite volume - are separate servers with their
 own keys and connections, not one service. For simple redundancy without PostgreSQL, run one active instance and a
@@ -1710,7 +1719,8 @@ query that declares a **`keyset`** pages with a cursor instead:
 
 - **`keyset`** is one to four of the query's result columns, unique together and never null, each written as in an
   `ORDER BY` - a name or a `"quoted"` one, then `asc` (the default) or `desc`. A column the described result doesn't
-  have refuses the save; so does a parameter named `cursor`, or a statement that writes.
+  have refuses the save; so does a parameter named `cursor` or `qag_after_<n>` (the names a cursor's values are bound
+  by), or a statement that writes.
 - **Every page is in the keyset's order.** The statement runs as a subquery, filtered to the rows after the cursor and
   ordered by the keyset: `SELECT * FROM (<sql>) qag_keyset WHERE (created_at < :a0) OR (created_at = :a0 AND id >
   :a1) ORDER BY created_at DESC, id`. The cursor's values are bound as parameters, never written into the SQL. An
@@ -1972,6 +1982,7 @@ tag.
 | `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables. |
 | `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. A run of a version with `record_parameters` on carries `parameters`, the values it was bound with (text cut at 200 characters); no run keeps them otherwise ([Data protection](DATA_PROTECTION.md)). |
 | `GET /api/v1/queries/{name}/stats` | Its figures from every run counted, by the hour: `runs`, `errors`, `avg_duration_ms`, `max_duration_ms`, `avg_rows` (per successful run), `last_run_at`, `days` (runs and errors per day, in the server's time zone), `last_24_hours`, and `since`, the first hour counted. `version` for one version; every version without it. History keeps each version's newest runs (`QUERYAPIGATE_HISTORY_LIMIT`, 50) or a sample of them (`QUERYAPIGATE_HISTORY_SAMPLE_RATE`), so totals are read here, not from it: every run is counted, sampled out or not, served by Python or a data plane. Kept 400 days; counting starts at the upgrade to 0.55, from the runs history held then. |
+| `GET /api/v1/queries/{name}/metrics` | Its figures over `window` - `24h` (the default), `7d`, `30d` or `90d` - what the Console's Metrics tab draws: a `summary` (`runs`, `errors`, `availability` in percent, `avg_ms`, `max_ms`, `p50`, `p75`, `p90`, `p95`, `p99`, `avg_rows`, `rows`), a `series` with every hour (24h, 7d) or day (30d, 90d) of the window - `at`, its start on the server's clock, and the same figures - `versions` (runs a point of each version, with every version), the top 20 `callers` and `other_callers`, and `sources`: runs by the door they came through (`rest`, `mcp`, `export`, `dataplane`). Percentiles are read from latency buckets - within a quarter of the true value, never above `max_ms`. `detail_since` is the first hour with latency and callers: hours counted before the upgrade to schema 24 have totals only. `version` for one version; every version without it. |
 | `POST /api/v1/queries/validate` | Check a definition without saving it. Returns every problem found, the parameters the SQL uses and the tables it reads. |
 
 v1 names fields for what they are: `sql` (not `sql_query`), `parameters` (not `query_parameters`), and no
@@ -2060,7 +2071,7 @@ and those `workspaces`.
 
 | Method and path | What it does |
 |---|---|
-| `DELETE /api/v1/history?caller=` | Forget a person: delete every run by that caller, its events and its usage counts (`dry_run=true` counts them; anything but `true` or `false` is a 400, never an erasure). Audited as `forget_caller`, by the caller's SHA-256 - pseudonymous: confirmable by someone who knows the name. With several instances, runs another has queued may land a second later: check with `dry_run`. Owners only (`history.forget`); [Where data goes](DATA_PROTECTION.md#a-person-asks-for-their-data-to-be-erased). |
+| `DELETE /api/v1/history?caller=` | Forget a person: delete every run by that caller, its events, its usage counts, its async jobs and its runs' counts by caller (`caller_hours`; a query's own totals name no one and stay) (`dry_run=true` counts them; anything but `true` or `false` is a 400, never an erasure). Audited as `forget_caller`, by the caller's SHA-256 - pseudonymous: confirmable by someone who knows the name. With several instances, runs another has queued may land a second later: check with `dry_run`. Owners only (`history.forget`); [Where data goes](DATA_PROTECTION.md#a-person-asks-for-their-data-to-be-erased). |
 | `GET /api/v1/history` | Every saved query's runs, newest first, as `{items, next_cursor}`. Filters: `query`, `version`, `status` (`success` or `error`), `key`, `since` (inclusive) and `until` (exclusive), each a date or a time; `limit` (default 100) and `cursor`. One query's runs alone: `GET /api/v1/queries/{name}/history`. |
 | `GET /api/v1/audit` | Administrative changes, newest first: each entry's `timestamp`, `actor`, `action`, `target`, `changes`, and its place in the [hash chain](#a-tamper-evident-chain) (`seq`, `hash`). Filters: `action`, `actor`, `target`, and `q` (matches the time, actor or target). The response also carries `total` (entries stored, before filtering), `actions` (every action in the log) and `retention` (how many entries the log keeps, `QUERYAPIGATE_AUDIT_LOG_LIMIT`). Paged: `limit` entries (1-1000, default 1000), and `next_cursor` - send it as `cursor` for the next page; `null` on the last. |
 | `GET /api/v1/audit/delivery` | Each [SIEM output](#streaming-the-audit-log-to-a-siem)'s progress: `delivered_seq`, `behind`, `last_error`, the delivering `instance`. |
@@ -2074,7 +2085,7 @@ and those `workspaces`.
 | `PATCH /api/v1/collections/{name}` | Rename it: `{"name": "new"}`. Grants follow, and nobody's access narrows part-way. Into an existing collection only with `"merge": true` (409 `collection_exists` otherwise), which also finishes a rename that was interrupted. |
 | `GET /api/v1/collections/{name}/postman` | The collection as a Postman Collection v2.1 file. It holds no key. |
 | `POST /api/v1/collections/import` | A collection bundle - `{"bundle": {...}, "on_conflict": "fail", "collection": null, "dry_run": false}` - imported as `queryapigate collection import` does: checked whole, then all or nothing (409 `query_exists` on a conflict). The answer lists each query with what happens to it (`created`, `new_version`, `skipped`, `conflict`), the connections not defined here, and the keys and roles gaining access. `dry_run: true` answers that and writes nothing, reporting a conflict instead of refusing it. See [Exporting and importing a collection](#exporting-and-importing-a-collection). |
-| `GET /api/v1/examples` | Whether the [example APIs](EXAMPLES.md) are installed: `loaded`, or `partial` after an interrupted load, and what they are. |
+| `GET /api/v1/examples` | Whether the [example APIs](EXAMPLES.md) are installed: `loaded`, or `partial` after an interrupted load, and what they are. A server-wide role's: the examples are the server's. |
 | `POST /api/v1/examples` | Install them, the example workspace and its members too (idempotent; completes an interrupted load). The example keys' secrets and the members' admin tokens are in the response, shown this once. 409 `examples_conflict`, changing nothing, if something that isn't an example holds one of their names. A server-wide owner's. |
 | `DELETE /api/v1/examples` | Remove exactly what is marked as an example, and the example workspace unless something of yours is in it (`workspace_kept`). `keys_still_granted` names other keys granted an example collection, whose grant now reaches nothing. A server-wide owner's. |
 
@@ -2279,7 +2290,7 @@ queryapigate config apply queryapigate.yaml               # all or nothing; --dr
 queryapigate config new-key                               # a secret and its secret_sha256, for a new key
 ~~~
 
-**A file describes one workspace** ([Workspaces](#workspaces), experimental): an optional top-level `workspace:
+**A file describes one workspace** ([Workspaces](#workspaces)): an optional top-level `workspace:
 team-a` says which; without it, `default` - as every file before workspaces. It is applied there and only there, and
 it must exist (a file fills a workspace, it doesn't make one). `config export --workspace team-a` writes one, with
 its `workspace:`; `config diff` and `config apply` go by the file's. Over the API, a file is applied only to the
@@ -2288,7 +2299,9 @@ manages are per workspace too.
 
 Against a running server, for CI: `POST /api/v1/config/diff` and `POST /api/v1/config/apply` (`?prune=true`,
 `?dry_run=true`), with the file as JSON or as YAML (`Content-Type: application/yaml`). Owners only - the
-`config.apply` capability, since a file can change anything; a workspace's own owner applies its file. Or the CLI, with `--server`: it posts the file and shows
+`config.apply` capability, since a file can change anything; a workspace's own owner applies its file - with its
+password-holding connections and destinations left out of it, since their `${VAR}` references are a server-wide
+role's ([what a workspace doesn't do](#workspaces)). Or the CLI, with `--server`: it posts the file and shows
 the answer as it would locally, the key from `QAG_API_KEY` (never an argument, so never in a log), and opens no
 store of its own:
 
@@ -2747,9 +2760,18 @@ policies apply, and their role comes from their groups:
 
 ## Workspaces
 
-> **Experimental** - may change in any minor release, always noted in the changelog
-> ([what that means](../CHANGELOG.md#versioning-and-compatibility)). A server with only `default` behaves exactly as
-> before, and that part is under the promise.
+> **Stable** since 0.59, under the compatibility promise ([what that means](../CHANGELOG.md#versioning-and-compatibility)):
+> the `/w/<workspace>/` prefix on every route, the `/api/v1/workspaces` routes and their members, the `workspace`
+> field wherever it appears (audit entries, configuration files), the error codes (`workspace_not_found`,
+> `workspace_required`, `workspace_not_empty`, `workspace_name_retired` and the rest), the workspace-qualified names
+> in `/metrics`, `QUERYAPIGATE_JWT_WORKSPACE_CLAIM` and `QUERYAPIGATE_MCP_WORKSPACE_CLAIM`, the CLI's `--workspace`,
+> and the boundary: a key, a signed-in user or an agent acts only in its own workspace, and a membership's role only
+> in its own ([ADR 0023](adr/0023-workspaces.md)). Routes, fields, settings and options may still be added - below,
+> what may come; none is removed or renamed except through the deprecation process. Limits: one process, store and
+> encryption key for every workspace, and server-wide administrators see all of them; no per-workspace resource
+> limits; one audit log, trimmed for all; one JWT issuer; files, folders and secret references are a server-wide
+> role's, so a workspace's configuration file holds no passwords; the data plane serves `default` only - each in
+> "What a workspace doesn't do", below.
 
 A workspace is **delegated administration inside one server** ([ADR 0023](adr/0023-workspaces.md)): one gateway for
 many teams, each managing its own connections, saved queries, API keys, roles, destinations and exports - each name
@@ -2761,9 +2783,10 @@ see everything. It protects teams from each other's mistakes and reach, not from
   removed. A server that never creates a second workspace sees no difference.
 - **Server-wide roles and memberships.** An administrator's own `role` applies everywhere, as before. A
   **membership** gives them one of the same four roles in one workspace and nothing outside it - without what only a
-  server-wide role gives: managing administrators, the server's settings, re-encrypting secrets, applying
-  configuration files, deleting a person's runs, and creating or removing workspaces. A workspace's owner manages its
-  members. An administrator whose only roles are in other workspaces gets `403 workspace_required`, naming them.
+  server-wide role gives: managing administrators, the server's settings, re-encrypting secrets, deleting a
+  person's runs, the bundled examples, and creating or removing workspaces. A workspace's owner manages its members,
+  and applies its [configuration files](#configuration-as-code) - each to its own workspace only. An administrator
+  whose only roles are in other workspaces gets `403 workspace_required`, naming them.
 - **Removing** a workspace takes it being empty: what it owns is deleted, or moved, first - never with it.
   Removing an administrator ends their memberships.
 - Every change - a workspace created, described or removed, a member added, changed or removed - is in the audit log.
@@ -2816,6 +2839,44 @@ see everything. It protects teams from each other's mistakes and reach, not from
 - **`/metrics`** counts a key or connection outside `default` under its workspace-qualified name -
   `key="team-b/partner"`, `connection="team-b/lite"` - so two workspaces' `partner` keys are two series. `default`'s
   names are as they were.
+
+**What a workspace doesn't do.** These are its limits as it stands - plan around them; the
+[threat model](THREAT_MODEL.md)'s Workspaces section gives the reasons.
+
+- **No per-workspace resource limits.** The connection pool, event-stream slots, async-job runners, webhook
+  delivery threads and the load on a shared database are the whole server's: one busy workspace - many slow jobs,
+  slow webhook receivers, long queries - slows the others. What bounds a workspace is its keys' own rate limits,
+  quotas and `query_timeout`/`max_rows`, and `QUERYAPIGATE_JOB_MAX_QUEUED`, which is per caller, not per workspace.
+  Give a team that needs guaranteed capacity a server of its own.
+- **One audit log.** It is trimmed to its newest `QUERYAPIGATE_AUDIT_LOG_LIMIT` entries for every workspace together,
+  so one workspace's many changes push out others' older entries. Keep the whole record by streaming it to a SIEM or
+  setting `QUERYAPIGATE_AUDIT_LOG_EXPORT_FILE`.
+- **One identity setup.** Signed-in users come from the server's one JWT issuer (`QUERYAPIGATE_JWT_ISSUER`,
+  `QUERYAPIGATE_JWT_JWKS_URL`); a claim - `QUERYAPIGATE_JWT_WORKSPACE_CLAIM`, and `QUERYAPIGATE_MCP_WORKSPACE_CLAIM`
+  for AI agents - picks the workspace, not a per-workspace issuer. Console SSO groups (`QUERYAPIGATE_SSO_ROLES`) give
+  server-wide roles only: memberships are given in QueryAPIGate, by a workspace's owner, and someone invited to a
+  workspace signs in through SSO with no group needed.
+- **Local files, folders and secret references are the server's.** Connections that open files on the server,
+  fields holding `${VAR}`/`${file:...}`/Vault/AWS references, and local-folder destinations (`default` only) are a
+  server-wide role's to set up - above.
+- **A workspace's configuration file holds no passwords.** A file never holds a secret, only a reference, and a
+  reference is a server-wide role's - so a workspace's owner keeps the `connections` and `destinations` that have a
+  password out of their file, and sets those up in the Console or the API, where they type the password in. A
+  section left out is left alone; one that's in the file is the truth, so a connection in it without its
+  `password` loses the stored one (`config diff` shows it). Queries, roles, keys, descriptions, exports and webhooks
+  (a webhook's `secret` left out is kept) go in the file as for anyone.
+- **Server-wide views.** `/metrics` covers every workspace, with qualified names (set `QUERYAPIGATE_METRICS_TOKEN`
+  on a server with workspaces); verifying the audit chain, the instance list and the server's alerts are server-wide
+  roles'. An administrator's name is one caller's on the whole server, so a workspace's owner making a key can learn
+  that an administrator of that name exists - the name only.
+- **The data plane serves `default`.** The Rust data plane ([ADR 0030](adr/0030-shipping-the-data-plane.md)) answers
+  `default`'s saved queries; a call in another workspace is passed to the Python server, so it gets Python's
+  throughput.
+- **The people who run the server**, and the shared process, store and encryption key - the first paragraph above.
+
+**What may still be added.** Per-workspace resource limits, identity-provider groups mapped to memberships,
+per-workspace folders or issuers, and a way for a workspace's file to keep a stored password are possible later - as new settings, fields and options, without removing or
+renaming any route, field or behaviour described here.
 
 ## Authentication and permissions
 
@@ -3258,7 +3319,7 @@ Turn it on with **one** way to verify tokens, and a role saying what signed-in u
 | `QUERYAPIGATE_JWT_ROLE` | The [role](#permission-roles-templates) every signed-in user gets. |
 | `QUERYAPIGATE_JWT_ROLE_CLAIM` | Or: a claim naming each user's role (a string or a list - the first existing role wins; dotted paths such as `app_metadata.roles` work). Falls back to `QUERYAPIGATE_JWT_ROLE`. |
 | `QUERYAPIGATE_JWT_USER_CLAIM` | The claim identifying the user (default `sub`). |
-| `QUERYAPIGATE_JWT_WORKSPACE_CLAIM` | A claim naming the [workspace](#workspaces) a user belongs to (experimental). The token, not the request path, decides a signed-in user's workspace, so a user signed in for one team can't reach another's by changing the `/w/<workspace>/` prefix. Unset, every signed-in user acts in the default workspace. |
+| `QUERYAPIGATE_JWT_WORKSPACE_CLAIM` | A claim naming the [workspace](#workspaces) a user belongs to. The token, not the request path, decides a signed-in user's workspace, so a user signed in for one team can't reach another's by changing the `/w/<workspace>/` prefix. Unset, every signed-in user acts in the default workspace. |
 
 Needs `pip install "queryapigate[jwt]"` (included in the Docker image). Settings that would make checking unsafe
 stop startup: both or neither of a secret and a JWKS URL, a JWKS URL without issuer and audience (a provider
@@ -3948,6 +4009,12 @@ sends it - with these headers:
 (default a day, `0` stops it at once), each signature space-separated in `webhook-signature`, so the receiver can roll
 over without refusing one. `DELETE .../previous` ends that early.
 
+A [configuration file](#configuration-as-code) may give a webhook's `secret` as a `${VAR}` or a secret provider's
+reference, so that the receiver and the server read the same secret. That is a server-wide role's to set, and to send
+elsewhere - changing the URL of a webhook that has one - as a connection's password reference is
+([workspaces](#workspaces)): the allow-lists are the whole server's. A role in a workspace rotates it to a secret of
+the server's making.
+
 **Delivery.** At least once, in event order, per webhook: each has a cursor - the last event acknowledged - and a
 lease in the store, so one instance delivers it at a time. A `2xx` within 10 seconds acknowledges; anything else - a
 status, a timeout, a refused connection, a redirect (never followed) - is retried after 10 s, 1 min, 10 min, 1 h, then
@@ -4025,6 +4092,7 @@ already reported or dismissed. `target` names what to fix: a `key`, `query`, `co
 | `query_share` | warning | A slow saved query was refused 10 calls or more in the last hour for holding its share of a server process's threads (`QUERYAPIGATE_QUERY_SHARE`, `503 query_share`) |
 | `history_failed`, `history_dropped` | warning | Runs could not be recorded, or were dropped because the store could not keep up |
 | `instances_not_shared` | warning | Several processes share this store, and some of them without Redis - their rate limits and cache are per process |
+| `instances_cache_differs` | warning | Processes sharing this store point at different cache servers (`QUERYAPIGATE_REDIS_URL`) - their rate limits and cache are kept apart |
 | `instances_versions_differ` | warning | Processes sharing this store run different versions - expected only during a rolling upgrade |
 | `break_glass_used` | warning | The shared `QUERYAPIGATE_API_KEY` was used in the last 24 hours although named owners exist |
 | `export_failing` | warning | An export's newest run failed - nothing new reaches its destination until one succeeds |
@@ -4143,13 +4211,17 @@ curl 'http://127.0.0.1:5000/api/v1/usage/agents?since=2026-10-10' -H "X-API-Key:
 ~~~json
 {"items": [{"id": "3f9c2a1b7d4e-4242", "host": "api-1", "pid": 4242, "role": "serve", "version": "0.29.0",
             "shared_limits": true, "started_at": "2026-10-04 09:00:12", "last_seen": "2026-10-04 12:47:03",
-            "this": true}],
+            "this": true, "cache": {"url": "redis://cache.internal:6379/0", "server": "Valkey 8.1.12"}}],
  "problems": []}
 ~~~
 
 Each process records itself at startup and refreshes `last_seen` as it serves requests (at most every 30 seconds), so
-the health checks a deployment already runs keep an idle one listed. `problems` holds `instances_not_shared` and
-`instances_versions_differ`, the same as the alerts of those names; both are also logged at startup.
+the health checks a deployment already runs keep an idle one listed. `cache` is the Redis-compatible server it keeps
+its response cache and rate limits in, as it started: the URL with its password redacted, and what the server said it
+is from `INFO` (`null` when it didn't answer). `cache` is `null` for a process caching in its own memory, and for one
+started before 0.59, until it restarts. `problems` holds `instances_not_shared`, `instances_cache_differs` (the URLs
+differ) and `instances_versions_differ`, the same as the alerts of those names; all three are also logged at
+startup.
 
 ## Run history
 
@@ -5109,7 +5181,7 @@ registers the client. QueryAPIGate never sees a password.
 | `QUERYAPIGATE_MCP_SCOPE` | `queryapigate.mcp` | The scope a token must carry. |
 | `QUERYAPIGATE_MCP_ROLE` | unset | The role every agent signed in this way gets... |
 | `QUERYAPIGATE_MCP_ROLE_CLAIM` | unset | ...or the token claim naming its role (a string or a list; the first existing role wins). |
-| `QUERYAPIGATE_MCP_WORKSPACE_CLAIM` | `QUERYAPIGATE_JWT_WORKSPACE_CLAIM`'s | The token claim naming the [workspace](API.md#workspaces) the agent belongs to (experimental, as workspaces are); its role is that workspace's. Neither set, every agent is in the default workspace. |
+| `QUERYAPIGATE_MCP_WORKSPACE_CLAIM` | `QUERYAPIGATE_JWT_WORKSPACE_CLAIM`'s | The token claim naming the [workspace](API.md#workspaces) the agent belongs to; its role is that workspace's. Neither set, every agent is in the default workspace. |
 
 Set the first two, and a role, to turn it on; anything half-set, or not `https://` (except `localhost`), stops
 startup. Then:
@@ -5293,7 +5365,7 @@ QueryAPIGate is built to expose specific query results, not database credentials
 - Scoped API keys: restrict a key to a set of connections, and/or to a specific allow-list of saved queries,
   independent of any connection grant - individual queries in that list can also be curated for write access,
   without granting it anywhere else reachable through the key.
-- Workspaces (experimental, [ADR 0023](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/documentation/adr/0023-workspaces.md)): several teams on one server, each with its own
+- Workspaces ([ADR 0023](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/documentation/adr/0023-workspaces.md)): several teams on one server, each with its own
   connections, saved queries, API keys, roles, destinations and exports - names unique within it - and its own
   history, audit entries, alerts and events. An administrator can have a role in one workspace only; a workspace's
   owner manages its members. Every route also answers at `/w/<workspace>/...`; a key works in its own.
@@ -5520,7 +5592,7 @@ called `examples`.
 | `queryapigate examples status` | Say whether they are loaded (`Loaded`, `Partly loaded`, or `Not loaded`). |
 | `QUERYAPIGATE_LOAD_EXAMPLES=yes` | Load them at server start - for a container (`docker run -e QUERYAPIGATE_LOAD_EXAMPLES=yes -v qag:/data ...`). Idempotent across restarts. Unset, or `no`, leaves things as they are: it never removes anything - use `unload`. |
 | Admin UI | Once loaded, API Repository in the `default` workspace shows an "Example data is loaded" line with **Remove examples** (and **Finish loading** after an interrupted load). Loading itself is the command above, the variable below or the API. |
-| `POST` / `DELETE` / `GET /api/v1/examples` | The same, over [HTTP](API.md#example-apis). Loading and removing take a server-wide **owner** (the shared key is one): they make and remove administrators. |
+| `POST` / `DELETE` / `GET /api/v1/examples` | The same, over [HTTP](API.md#example-apis). Loading and removing take a server-wide **owner** (the shared key is one): they make and remove administrators. Reading their status takes a server-wide role. |
 
 Everything installed is **marked `example`** (`"example": true` on each query, role, key and connection; the example
 workspace and its administrators are marked by being made by `queryapigate-examples`, a name no administrator may
@@ -5647,7 +5719,7 @@ Granting a second collection to any role - yours or this one - works the same wa
 
 ## 6. A team's own workspace: `example-stores`
 
-A server with several teams on it gives each a [workspace](adr/0023-workspaces.md) (experimental): its own
+A server with several teams on it gives each a [workspace](adr/0023-workspaces.md): its own
 connections, saved queries, keys and roles, and members who administer it and nothing else. The examples load one -
 the store operations team's - so you can see that without setting it up:
 
@@ -5668,8 +5740,7 @@ curl 'http://127.0.0.1:5000/api/v1/queries'                        -H 'X-API-Key
 ~~~
 
 A key acts in its own workspace, so the `example-stores` key needs no `/w/...` in the path; an administrator names
-the workspace (`/w/example-stores/...`), as the Console does for them. Loading the examples is what turns
-workspaces on, so the server logs that this experimental feature is in use. The examples themselves are the
+the workspace (`/w/example-stores/...`), as the Console does for them. The examples themselves are the
 server's, not a workspace's: `/api/v1/examples` loads, removes and reports `default`'s examples and this workspace
 together, whichever workspace it's asked from.
 
@@ -5687,7 +5758,7 @@ history and audit entries still name it - but a later `load` brings the examples
   `payment.rental_id`/`staff_id`, `staff.store_id` and `address.customer_id` are all real foreign keys, not just
   similarly-named columns. `category` has a primary key and no foreign key into it from anywhere - a deliberate
   contrast, a plain lookup table rather than something joined into the example queries.
-- **Query flow diagram** (API Repository → `example_all_rentals` → Access tab): a real node-link diagram of all
+- **Query flow diagram** (API Repository → `example_all_rentals` → Access → Query flow): a real node-link diagram of all
   six tables and five joins that query's SQL actually touches (`rental` → `film`/`customer`/`payment` →
   `staff` → `store`), built from real SQL parsing, not a text-search guess.
 - **Table-scoped autocomplete**: in the API Designer against the `examples` connection, type `r.` or `f.` after
@@ -5788,10 +5859,10 @@ SQL editor, the demo video and the architecture.
 <p align="center">
   <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/workspaces.png">
     <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/workspaces.png"
-         alt="The Workspaces screen (experimental): three workspaces - catalogue, default (this tab's) and payments - with their descriptions, member counts and Work here, edit and remove actions; below, the members of payments, bea as owner and dmitri as developer, each role changeable, and a form to add a member. The sidebar's workspace switcher sits under the wordmark" width="820">
+         alt="The Workspaces screen: three workspaces - catalogue, default (this tab's) and payments - with their descriptions, member counts and Work here, edit and remove actions; below, the members of payments, bea as owner and dmitri as developer, each role changeable, and a form to add a member. The sidebar's workspace switcher sits under the wordmark" width="820">
   </a>
   <br>
-  <sub>Workspaces (experimental): teams on one server, each running its own connections, queries and keys - with the switcher under the wordmark, and each workspace's members.</sub>
+  <sub>Workspaces: teams on one server, each running its own connections, queries and keys - with the switcher under the wordmark, and each workspace's members.</sub>
 </p>
 
 <table>
@@ -5839,9 +5910,9 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png" alt="Metrics screen with stat tiles for requests, error rate, active queries, pool and rate limiting, bars for requests by status and queries by connection, and a per-connection latency table">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png" alt="Metrics screen for every API in the workspace over the last 24 hours: tabs down the left for Performance, Availability, Activity, APIs, Callers, Served by and Live, a 24h, 7d, 30d, 90d and Custom range picker, and the APIs tab's sortable table of each API's runs, share, failures, availability, average time, p95, rows a run and last run">
 </a>
-<br><sub>Live metrics with no Prometheus required - or import the bundled Grafana dashboard for history</sub>
+<br><sub>Every API's latency percentiles, availability and runs over any range - from every run counted, no Prometheus required</sub>
 </td>
 </tr>
 </table>
@@ -5907,7 +5978,7 @@ SQL editor, the demo video and the architecture.
 <tr>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/alerts.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/alerts.png" alt="Alerts screen with a tab per check - key expiry, unused keys, failing connections, query errors, slow queries, rate limits, delivery, agents, sign-in, open access, audit log, secrets, instances and run history - listing a critical failing connection and warnings for the shared admin key being used, an expiring key, keys over their rate limit, a failing query and a write awaiting approval, each with what to do and a link to fix it">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/alerts.png" alt="Alerts screen with a tab per check and its count - key expiry, unused keys, failing connections, query errors, slow queries, rate limits, delivery, agents, sign-in, open access, audit log, secrets, instances and run history - a severity row, search and an Affects filter, and a table grouped by severity: a critical failing connection and warnings for the shared admin key being used, an expiring key, keys over their rate limit, a failing query and a write awaiting approval, each with its check, what it affects, since when, and buttons to open it or dismiss it">
 </a>
 <br><sub>Alerts: failing connections, expiring keys, failing or slow queries, rate limits being hit - each with what to do, clearing by itself once fixed</sub>
 </td>
@@ -6051,7 +6122,7 @@ run a saved query and write the full result to a file (for cron/systemd/Kubernet
 | `--param` `name=value` | a query parameter, e.g. --param customer_id=42 (repeatable) (repeatable) |
 | `--timeout` `TIMEOUT` | seconds allowed for the query (default: the server setting, QUERYAPIGATE_QUERY_TIMEOUT) |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 ### `queryapigate collection`
 
@@ -6069,7 +6140,7 @@ write a collection's queries (latest version of each: SQL, description, tags, pa
 | `--base-url` `BASE_URL` | the {{baseUrl}} variable of a postman export (default: %(default)s) (default `http://127.0.0.1:5000`) |
 | `--out` `OUT` | write to this file instead of stdout (written to a temp file and renamed into place, so a failure leaves nothing behind) |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 #### `queryapigate collection import`
 
@@ -6082,7 +6153,7 @@ save every query in a bundle into this home folder, into its collection - valida
 | `--collection` `COLLECTION` | import into this collection instead of the bundle's own |
 | `--dry-run` | report what would happen; write nothing |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 ### `queryapigate config`
 
@@ -6099,7 +6170,7 @@ write connections, destinations, roles, saved queries, API keys, descriptions an
 | `--examples` | include the bundled examples too |
 | `--out` `OUT` | write to this file instead of stdout |
 | `--server` `URL` | a running server's base URL, instead of this home's store - the key in QAG_API_KEY (an owner's) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 #### `queryapigate config diff`
 
@@ -6136,7 +6207,7 @@ copy saved queries from one running server to another - development to staging t
 | `--prune` | also delete, on --to, what a file put there and --from no longer has |
 | `--dry-run` | say what would change on --to; change nothing |
 | `--json` | the result as JSON, for a script |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace to copy (default: default) |
+| `--workspace` `NAME` | the workspace to copy (default: default) |
 
 #### `queryapigate config new-key`
 
@@ -6155,7 +6226,7 @@ install four worked example scenarios - queries in collections, roles, and a sma
 | Argument | Meaning |
 |---|---|
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 #### `queryapigate examples unload`
 
@@ -6164,7 +6235,7 @@ remove exactly what `examples load` installed (and nothing else)
 | Argument | Meaning |
 |---|---|
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 #### `queryapigate examples status`
 
@@ -6173,7 +6244,7 @@ say whether the examples are loaded
 | Argument | Meaning |
 |---|---|
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 ### `queryapigate admins`
 
@@ -6249,7 +6320,7 @@ describe published saved queries' result columns and their types (ADR 0034) - th
 | `NAME` | saved queries to describe (optional; several) |
 | `--all` | describe every published query again |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 ### `queryapigate generate-queries`
 
@@ -6265,7 +6336,7 @@ experimental: generate tables' read queries - each one's list and its lookups by
 | `--schema` `SCHEMA` | the tables' schema (PostgreSQL) or database (MySQL), if not the connection's |
 | `--out` `OUT` | write to this file instead of stdout |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 ### `queryapigate import-spring-repository`
 
@@ -6283,7 +6354,7 @@ experimental: import Spring Data repositories' query methods - native and JPQL @
 | `--no-check` | don't look the tables and columns up on the connection - the Java alone |
 | `--out` `OUT` | write to this file instead of stdout |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 ### `queryapigate check-plans`
 
@@ -6296,7 +6367,7 @@ experimental: EXPLAIN published saved queries (PostgreSQL, MySQL, MariaDB) and l
 | `--json` | the findings as JSON, for a script |
 | `--fail-on-findings` | exit 1 when any query has a finding - a gate for CI |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 ### `queryapigate runs`
 
@@ -6335,7 +6406,7 @@ run a saved export once, now
 |---|---|
 | `name` | the export |
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 #### `queryapigate exports list`
 
@@ -6344,7 +6415,7 @@ list saved exports
 | Argument | Meaning |
 |---|---|
 | `--home` `HOME` | folder holding queryapigate.db (default: $QUERYAPIGATE_HOME or the current directory) |
-| `--workspace` `NAME` | experimental, with workspaces: the workspace whose queries, connections, keys and exports this acts on (default: default) |
+| `--workspace` `NAME` | the workspace whose queries, connections, keys and exports this acts on (default: default) |
 
 
 # Performance, v5: a Rust data plane in front of /q/
@@ -9318,7 +9389,7 @@ administrator a Console link that said what they liked in the Console's own erro
 Now only the code travels, and the Console says what each one means in its own words; the reason, with whatever the
 provider said, is in the audit log.
 
-### Workspaces: one team's reach, not another's (ADR 0023, experimental)
+### Workspaces: one team's reach, not another's (ADR 0023)
 
 Workspaces ([ADR 0023](adr/0023-workspaces.md)) let several teams administer one server: each owns its connections,
 saved queries, keys, roles, destinations and exports. The boundary they draw is **between teams who share a server**,
@@ -9328,9 +9399,12 @@ not between a hosted service's tenants. What it holds against, and how:
   request, never on a thread a later request reuses) and every statement on a workspace's table filters on it - names
   are unique per workspace in the store's own keys, so there is nothing for a forgotten filter to match by name
   alone across workspaces. Work that outlives the request - a stream's rows, queued history, events and usage counts
-  - carries the workspace it was started in. `tests/test_workspace_isolation.py` builds two workspaces with the same
-  names for everything and checks each route reaches only its own: a lookup that forgot its workspace shows up there
-  as the other workspace's data.
+  - carries the workspace it was started in. A pooled database session, and an in-memory DuckDB, is one workspace's
+  too: two workspaces' connections with the same settings never share one, so a temporary table or an in-memory
+  DuckDB's tables stay their team's (before 0.59, two `:memory:` DuckDB connections made in the same second shared
+  one - found in the boundary review of 2026-12-11). `tests/test_workspace_isolation.py` builds two workspaces with
+  the same names for everything and checks each route reaches only its own: a lookup that forgot its workspace shows
+  up there as the other workspace's data.
 - **A key can't leave its workspace**, prefix or not: its secret says which workspace it is in. Naming another, or
   one that doesn't exist, is the same `404` - a caller can't use the error to list workspaces.
 - **A signed-in user can't leave their workspace either.** A federated (JWT) user's workspace comes from the token -
@@ -9362,7 +9436,10 @@ not between a hosted service's tenants. What it holds against, and how:
   providers' prefixes) are one for the whole server; nothing in them says which workspace a secret is for. So saving,
   testing or changing where a connection or destination that holds one - or `credentials` - sends it takes a
   server-wide role (`secretrefs.refuse_member_references()`); a member still runs it, switches it on and off, and
-  replaces the reference with a password of its own. Before 0.52 a workspace owner could test a connection whose
+  replaces the reference with a password of its own. A webhook's signing secret is one too, when a configuration
+  file gives it as a reference: a member may not set one, or send a webhook that has one to another URL - the
+  signatures would be keyed by another team's secret, over messages they know (before 0.59, found in the boundary
+  review of 2026-12-11); they rotate it to a secret of the server's making instead. Before 0.52 a workspace owner could test a connection whose
   password was another team's `${VAR}` against a host of theirs and receive it in the clear (found in the boundary
   review of 2026-11-20, and confirmed with a ClickHouse handshake to a listener).
 - **What happened is per workspace**: audit entries carry their workspace inside the hash chain, so rewriting whose
@@ -9382,11 +9459,18 @@ What it doesn't protect against - stated in the documentation's first paragraph 
 - **Shared infrastructure.** One process, one store, one encryption key for every workspace's connection passwords.
   A bug outside the lookups above - in the process, or in a driver - is a bug for every workspace. No per-workspace
   resource limits yet: one workspace can exhaust the shared connection pool, event-stream slots or database load for
-  the others (each key's own rate limits and quotas still apply). That includes the audit log the store keeps: it is
-  one log, trimmed to its newest `QUERYAPIGATE_AUDIT_LOG_LIMIT` entries (500 by default) for every workspace together,
+  the others (each key's own rate limits and quotas still apply) - and the async-job runners and webhook delivery
+  threads, which take the oldest waiting job and every webhook in turn, whichever workspace they are in: a workspace
+  with many slow jobs or slow receivers delays the others' (`QUERYAPIGATE_JOB_MAX_QUEUED` caps each caller's queue,
+  not a workspace's). That includes the audit log the store keeps: it is one log, trimmed to its newest
+  `QUERYAPIGATE_AUDIT_LOG_LIMIT` entries (500 by default) for every workspace together,
   so a workspace making many audited changes pushes others' older entries out of it - the hash chain still verifies,
   as a trim moves its anchor. Keep the whole record where no workspace can trim it: stream it to a SIEM, which holds
   undelivered entries back from the trim, or set `QUERYAPIGATE_AUDIT_LOG_EXPORT_FILE`.
+- **Administrators' names.** An administrator's name is one caller's everywhere, and no API key may take it - in any
+  workspace - so a name in the logs, `/metrics` and run history always means one caller. A workspace's owner making
+  a key can therefore learn that an administrator of that name exists somewhere on the server: the name alone, not
+  their roles or workspaces.
 - **The JVM, for what a server administrator set up.** An experimental H2 or JDBC connection is opened read-write on
   one shared JVM with only the SQL guard as its lock. Setting one up, or changing anything but its `active` flag and
   password, is a server-wide role's (above), so a workspace's owner can't choose its URL or jar - but one a server
@@ -9396,8 +9480,11 @@ What it doesn't protect against - stated in the documentation's first paragraph 
 - **Folders.** A local-folder destination is allowed only in `default`: `QUERYAPIGATE_EXPORT_DIRS` is the server's,
   and two workspaces writing under it could reach each other's files.
 
-Workspaces are experimental until a security review of this boundary, as `experimental.GRADUATION` requires of
-anything that guards access.
+Workspaces graduated in 0.59, after the reviews of this boundary above (0.39's, and those of 2026-11-05, 2026-11-20
+and 2026-12-11, each finding fixed and kept as a test in `tests/test_workspace_isolation.py` and beside it) and a staged run of two teams
+with the same names for everything against a real Keycloak - REST and MCP tokens carrying a workspace claim, and
+Console SSO - with the data plane, the MCP and events servers, PostgreSQL and Redis. CI holds the claims against
+Keycloak (`tests/test_workspace_keycloak.py`).
 
 ### Column masking: which values leave
 
@@ -10354,6 +10441,8 @@ role's capabilities allow ([Administrators and admin roles](API.md#administrator
 | `descriptions` | Descriptions of tables and columns, and who wrote each | Administrator's name | Until changed | `connections.read`; agents |
 | `query_result_columns` | Each saved query version's result columns and their types (ADR 0034): names and types, never values | - | Until the version is deleted | `queries.read`; callers of the query, in `/openapi.json`, MCP and `/catalog` |
 | `query_run_hours` | Each saved query version's runs counted by the hour: how many, how many failed, their durations and rows - what the Console's figures for a query are read from | - | 400 days, or until the version is deleted | `queries.read` |
+| `query_run_latency` | The same runs per hour by how long each took, in fixed latency buckets - what a query's percentiles in the Console are read from | - | As `query_run_hours` | `queries.read` |
+| `query_caller_hours` | The same runs per hour by caller and by the door they came through (REST, MCP, an export, a data plane): how many, how many failed, their durations and rows | Caller | As `query_run_hours`; `forget` deletes a caller's | `queries.read` |
 | `execution_history` | Each run: when, which query and version, the caller, the transport, rows, time, status, QueryAPIGate's error message; an ad-hoc run's parameter *names* and its SQL as `QUERYAPIGATE_HISTORY_ADHOC_SQL` says (`text`, `hash`, `none`); a saved query's parameter *values* only when its version has `record_parameters` on | Caller; parameter values, when kept, may be personal | The newest `QUERYAPIGATE_HISTORY_LIMIT` runs per version and `QUERYAPIGATE_HISTORY_ADHOC_LIMIT` ad-hoc runs - or `QUERYAPIGATE_HISTORY_RETENTION_DAYS` days; `QUERYAPIGATE_HISTORY_SAMPLE_RATE` keeps only a share | `observe` |
 | `events` | The event log (ADR 0020): each run as `/events` sends it - the same fields as its `execution_history` entry, every run whatever the sample rate | Caller | `QUERYAPIGATE_EVENTS_RETENTION_HOURS` (24 by default) | Each key its own events, through `/events`; the admin key every one |
 | `usage_counters` | Calls and rows per caller per day and month (quotas, ADR 0011) | Caller | 400 days | `observe` |
@@ -10433,12 +10522,13 @@ A person who signs in to call QueryAPIGate is named `jwt:<subject>` - their emai
 and usage counts. To erase them:
 
 ```bash
-queryapigate history forget jwt:alice@example.com --dry-run   # how many runs, events, usage periods and jobs
+queryapigate history forget jwt:alice@example.com --dry-run   # how many runs, events, usage periods, jobs and caller hours
 queryapigate history forget jwt:alice@example.com
 ```
 
 or `DELETE /api/v1/history?caller=jwt:alice@example.com` (owners only, `history.forget`). Their runs, events, usage
-counts - in the store and in Redis - and async jobs, with their parameters and results, are deleted, and the erasure is recorded in the audit log as `forget_caller` with the
+counts - in the store and in Redis - async jobs, with their parameters and results, and their runs' counts by caller
+(`query_caller_hours`) are deleted; a query's own counts name no one and stay. The erasure is recorded in the audit log as `forget_caller` with the
 caller's SHA-256 and the counts, not their name. That record is pseudonymous: someone who already knows the name can
 confirm that it was erased - which is how you show a request was met - but it names no one to anyone who doesn't.
 Their quota's count for the period starts again.
@@ -12672,7 +12762,7 @@ Open **<http://127.0.0.1:5000/console>**. The first time, it asks for an API key
 In the left sidebar, under **API**, click **API Designer**. This is the "write and run SQL, then save it as
 an endpoint" screen - distinct from **API Repository**, which lists endpoints you've already saved.
 
-[![API Designer: the Connection dropdown set to examples, the SQL editor holding this guide's query with its :rating parameter highlighted, the Save as New API, Explain and Run buttons above it, and the Schema tab on the right listing the example tables - address, category, customer, film, payment, rental, staff and store](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-api-designer.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-api-designer.png)
+[![API Designer: the connection picker showing examples and its file examples.db, the Explain, Save as API and Run buttons beside it, the SQL editor holding this guide's query with its :rating parameter highlighted, the Parameters row under it with :rating set to PG as a str, and the Schema tab on the right listing the example tables - address, category, customer, film, payment, rental, staff and store](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-api-designer.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-api-designer.png)
 
 *API Designer, with the connection picked in step 3 and the query from step 4 typed in.*
 
@@ -12687,8 +12777,9 @@ step 1 created, marked with an `example` badge. Your own databases join it there
 
 *The Connections screen, right after `examples load`.*
 
-Back in API Designer, the **Connection** dropdown at the top lists the same connections - every active one.
-Select **examples**.
+Back in API Designer, the connection picker at the top left names the connection a run goes to. Click it for
+the same connections, grouped by type and searchable by name, host or database. Pick **examples** (it's
+picked already when it's the only one).
 
 Click the **Schema** tab on the right side of the screen. It lists every table (`film`, `customer`,
 `rental`, `payment`, `category`, ...) - click one to see its columns. This is the same schema QueryAPIGate
@@ -12710,22 +12801,23 @@ that's expected. `:rating` is a **bound parameter**: its value arrives with each
 SQL, and is never pasted into it. That's the same mechanism
 [documentation/API.md](../documentation/API.md#parameter-rules) describes everywhere.
 
-To run it with a value, open the **Settings** tab on the right, put this in **Bound parameters**:
-
-```json
-{"rating": "PG"}
-```
-
-and click **Run** again. The result grid fills with the `PG` films. That value is only for this run; nothing
+To run it with a value, use the **Parameters** row under the editor: it has a field for every `:name` in the
+query. Type `PG` in the `:rating` field - its type, beside it, says `str` - and click **Run** again. (**As JSON**
+shows the same values as one JSON object, `{"rating": "PG"}`, if you'd rather type that.) The result grid fills with the `PG` films. That value is only for this run; nothing
 here is saved yet.
 
 ## Step 5: Save it as a new API
 
-Click **Save as New API**, in the toolbar beside **Run**. A form opens below the editor, on the same screen -
-no navigation, and your query stays exactly as you wrote it. Fill in:
+Click **Save as API**, in the toolbar beside **Run**. It opens the **New API** screen with what you tried
+already in it: the SQL, `examples` as its connection, and `query_parameters` holding `{"rating": {"type": "str"}}` -
+each parameter typed as you ran it. **← API Designer** at the top takes you back with your query as you left it.
 
-| Field | Value for this guide |
-|---|---|
+[![The New API screen opened from API Designer: Filename films_by_rating, Author and the description filled in, Default connection examples, this guide's SQL under What it runs, and the Summary on the right - GET /q/films_by_rating, examples (sqlite), :rating - with Cancel, Save as draft and Save](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)
+
+*New API, filled in from API Designer.*
+
+Fill in:
+
 | Filename | `films_by_rating` |
 | Author | your name |
 | Description | `Films with a given rating` |
@@ -12733,8 +12825,8 @@ no navigation, and your query stays exactly as you wrote it. Fill in:
 | Tags | leave blank |
 | `query_parameters` | `{"rating": {"type": "str", "enum": ["G", "PG", "PG-13", "R", "NC-17"], "description": "MPAA rating"}}` |
 
-`query_parameters` starts out holding `{"rating": {}}` - one entry for each parameter in your SQL, with no
-rules yet. Replace it with the line above.
+`query_parameters` starts out holding `{"rating": {"type": "str"}}` - one entry for each parameter in your SQL,
+typed but with no rules yet. Replace it with the line above.
 
 That last field is what turns `:rating` from "any text someone sends" into a validated, documented
 parameter - a request with a rating outside that list gets rejected with a clear error before your SQL ever
@@ -13210,7 +13302,7 @@ curl 'http://127.0.0.1:5000/q/orders_by_status?status=refunded' -H 'X-API-Key: d
 # {"error": "Invalid parameters: status must be one of: paid, pending", ...}
 ```
 
-In the admin UI, this is exactly the same **API Designer -> Save as New API** flow as a SQL query - pick
+In the admin UI, this is exactly the same **API Designer -> Save as API** flow as a SQL query - pick
 `shop-mongo` as the connection, and the SQL editor becomes a filter/projection/sort JSON editor instead.
 
 ## What's schemaless documents mean for the response shape
@@ -13287,7 +13379,7 @@ QUERYAPIGATE_API_KEY=demo-key queryapigate examples load
 
 ```
 Loaded the example APIs: 11 queries in 4 collections, 5 roles, and the 'examples' connection.
-And the 'example-stores' workspace (experimental): 2 queries of its own and 3 members (example-owner, example-developer, example-auditor).
+And the 'example-stores' workspace: 2 queries of its own and 3 members (example-owner, example-developer, example-auditor).
 Example API keys (store these now - they cannot be shown again):
   example-dashboard: sk_...
   example-executive: sk_...
@@ -17035,11 +17127,12 @@ dashboard showing traffic, errors, latency and per-connection load, and a few al
 
 QueryAPIGate serves Prometheus metrics at `/metrics` - no API key needed; a Prometheus on another machine sends
 `QUERYAPIGATE_METRICS_TOKEN` as a bearer token - and ships a Grafana dashboard built on them.
-The Console's **Metrics** screen shows the same numbers as a snapshot; Prometheus adds history, trends and alerting.
+The Live tab of the Console's **Metrics** screen shows the same numbers as a snapshot; Prometheus adds history, trends
+and alerting.
 
-[![The Metrics screen: stat tiles for requests, error rate, active queries, pool and rate limiting, bars for requests by status and queries by connection, and a per-connection latency table](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png)
+[![The Metrics screen's Live tab: stat tiles for requests, error rate, active queries, pool and rate limiting, bars for requests by status and queries by connection, and a per-connection latency table](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics-live.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics-live.png)
 
-*The Console's Metrics screen - a snapshot of the numbers `/metrics` serves.*
+*Observability → Metrics → Live - a snapshot of the numbers `/metrics` serves.*
 
 Everything below was run for real: Prometheus scraping a server, the dashboard imported into Grafana, and every one of
 its panel queries returning data.
@@ -18473,8 +18566,8 @@ them. Masking an export's incremental column is refused - the watermark is made 
 
 When a column should never leave a particular query unmasked - no matter who calls it, admins included - put the rule
 on the **query** rather than on each caller. In the Console it's the **Column masking** field on the save form (API
-Repository → New version, or the API Designer's **Save as New API**); the same field in the Designer's **Settings**
-pane masks a preview before you save. In a query definition it's a `mask` array, the same shape as a caller's:
+Repository → New API or New version); the same field in the Designer's **Settings** pane masks a preview, and
+**Save as API** carries its rules to the New API screen. In a query definition it's a `mask` array, the same shape as a caller's:
 
 ```bash
 curl -X POST http://127.0.0.1:5000/api/v1/queries -H 'X-API-Key: demo-key' -H 'Content-Type: application/json' -d '{
@@ -21082,9 +21175,11 @@ Source: https://queryapigate.com/Guide.dc.html?g=60-give-each-team-its-own-works
 connections, saved queries and API keys in a workspace of its own - its owner running it without reaching anyone
 else's, its apps calling it as if it were the only one, and you, the platform team, seeing all of it.
 
-> **Experimental** - workspaces are new in 0.38 and may change in a minor release, always noted in the changelog
-> ([what that means](../CHANGELOG.md#versioning-and-compatibility)). A server that never creates one behaves exactly
-> as before.
+Workspaces are **stable** since 0.59 ([ADR 0023](../documentation/adr/0023-workspaces.md)): the `/w/<workspace>/`
+prefix, the workspace and member routes, the claim settings and `--workspace` are under the compatibility promise. A
+server that never creates one behaves exactly as before. What a workspace doesn't do - no per-workspace resource
+limits, one audit log and JWT issuer for the server, no passwords in a workspace's configuration file - is in the
+[API reference](../documentation/API.md#workspaces).
 
 Until 0.38 a server had one namespace: every administrator's role applied to every connection, key and query, so
 "the payments team runs its own APIs and can't touch the catalogue team's" took a server per team. A **workspace**
@@ -21464,17 +21559,27 @@ curl http://127.0.0.1:5000/api/v1/usage/quotas -H 'X-API-Key: demo-key'
 These are the numbers a key's quota is measured against ([Give a partner a quota and a concurrency
 cap](52-give-a-partner-a-quota-and-a-concurrency-cap.md)).
 
-## 4. Server-wide, right now: the Metrics screen
+## 4. Every API together: the Metrics screen
 
-**Observability → Metrics** shows request volume, latency and error rate across the whole server. These come from
-in-memory counters, the same ones `/metrics` exposes in Prometheus format - so they count **only since this process
-started**, and a restart resets them. That's why a freshly restarted server shows low "Usage" numbers on the key and
-connection tables even when the 30-day sparklines are full: the sparklines read the durable run log, the Usage column
-reads these live counters.
+**Observability → Metrics** shows every API in the workspace the way a query's own Metrics tab shows one: tabs down the
+left for Performance (latency percentiles p50 to p99), Availability, Activity (runs by hour or day, and by API), APIs,
+Callers and Served by, over the last 24 hours, 7, 30 or 90 days, or a range of your own - Custom, or drag across a
+chart to zoom in. These come from the durable count of every run, kept 400 days, so a restart loses nothing; on
+PostgreSQL they add up every instance's runs. `GET /api/v1/metrics` backs it.
 
-[![The Metrics screen: stat tiles for requests, error rate, active queries, pool and rate limiting, and bars for requests by status and queries by connection - counted since this process started](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png)
+[![The Metrics screen's APIs tab: each API's runs, share, failures, availability, average time, p95, rows a run and last run over the last 24 hours, sortable and filterable, beside tabs for Performance, Availability, Activity, Callers, Served by and Live](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png)
 
-*Observability → Metrics.*
+*Observability → Metrics → APIs.*
+
+Its **Live** tab is different: request volume, error rate and connection pool across the whole server, from in-memory
+counters - the same ones `/metrics` exposes in Prometheus format - so they count **only since this process started**,
+and a restart resets them. That's why a freshly restarted server shows low "Usage" numbers on the key and connection
+tables even when the 30-day sparklines are full: the sparklines read the durable run log, the Usage column reads these
+live counters.
+
+[![The Metrics screen's Live tab: stat tiles for requests, error rate, active queries, pool and rate limiting, and bars for requests by status and queries by connection - counted since this process started](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics-live.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics-live.png)
+
+*Observability → Metrics → Live.*
 
 For dashboards and alerting over time, scrape `/metrics` - [Wire up Prometheus and
 Grafana](35-wire-up-prometheus-and-grafana.md).
