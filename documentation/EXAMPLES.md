@@ -27,9 +27,9 @@ called `examples`.
 |---|---|
 | `queryapigate examples load` | Install them. Idempotent: running it again changes nothing (no extra versions), and it finishes an interrupted load. |
 | `queryapigate examples unload` | Remove exactly what was installed - the queries, roles, keys, connection and database file, and the example workspace's members, and the workspace itself unless something of yours is in it. |
-| `queryapigate examples status` | Say whether they are loaded (`Loaded`, `Partly loaded`, or `Not loaded`). |
+| `queryapigate examples status` | Say whether they are loaded (`Loaded`, `Partly loaded` - with the scenarios that are in - or `Not loaded`). |
 | `QUERYAPIGATE_LOAD_EXAMPLES=yes` | Load them at server start - for a container (`docker run -e QUERYAPIGATE_LOAD_EXAMPLES=yes -v qag:/data ...`). Idempotent across restarts. Unset, or `no`, leaves things as they are: it never removes anything - use `unload`. |
-| Admin UI | Once loaded, API Repository in the `default` workspace shows an "Example data is loaded" line with **Remove examples** (and **Finish loading** after an interrupted load). Loading itself is the command above, the variable below or the API. |
+| Admin UI | **API, Templates, Example scenarios** loads one scenario at a time - the reporting, dashboard, export or partner API, the executive role (which brings the two collections it spans), or the example workspace - and says which are in. Once any are loaded, API Repository in the `default` workspace shows an "Example data is loaded" line with **Remove examples** (and **Load the rest** while only some are). |
 | `POST` / `DELETE` / `GET /api/v1/examples` | The same, over [HTTP](API.md#example-apis). Loading and removing take a server-wide **owner** (the shared key is one): they make and remove administrators. Reading their status takes a server-wide role. |
 
 Everything installed is **marked `example`** (`"example": true` on each query, role, key and connection; the example
@@ -201,7 +201,7 @@ history and audit entries still name it - but a later `load` brings the examples
   `staff` → `store`), built from real SQL parsing, not a text-search guess.
 - **Table-scoped autocomplete**: in the API Designer against the `examples` connection, type `r.` or `f.` after
   `FROM rental r JOIN film f ON f.film_id = r.film_id` - a popup of that table's real columns.
-- **Real SQL pretty-printing**: the SQL tab of any of these queries shows a real, `sqlglot`-formatted rendering,
-  not just a plain reflow.
+- **Real SQL pretty-printing**: the SQL tab of any of these queries (its Query section) shows a real,
+  `sqlglot`-formatted rendering, not just a plain reflow.
 - **Your own**: copy one of these queries into a new saved query pointed at your own connection - the SQL, parameter
   rules and `cache_ttl` carry over unchanged.
