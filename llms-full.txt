@@ -1742,6 +1742,35 @@ query that declares a **`keyset`** pages with a cursor instead:
   in costs what the first page does (offset page 9,000: 41 ms). A date, timestamp or decimal keyset is served by
   Python.
 
+### A parent row and its children in one call
+
+A form that captures a record and the rows that point at it - a person and their contacts, an order and its lines -
+can be one saved query. On PostgreSQL, a writable CTE inserts the parent and hands its new id to the children's
+`INSERT`:
+
+~~~json
+{
+    "name": "register_person",
+    "sql": "WITH p AS (INSERT INTO person (full_name) VALUES (:full_name) RETURNING id) INSERT INTO person_contact (person_id, kind, value) SELECT p.id, c.kind, c.value FROM p, unnest(ARRAY[:kinds], ARRAY[:vals]) AS c(kind, value) RETURNING person_id, kind, value",
+    "parameters": {"full_name": {"type": "str", "required": true},
+                   "kinds": {"type": "list", "items": "str"}, "vals": {"type": "list", "items": "str"}},
+    "connection_name": "crm", "description": "Register a person and their contacts", "publish": true
+}
+~~~
+
+`POST /q/register_person` with `{"params": {"full_name": "Asha Rao", "kinds": ["email", "phone"], "vals":
+["asha@example.com", "+91 98450 00000"]}}` writes the person and both contacts.
+
+- **One statement, so all of it or none:** a contact the database refuses (a `CHECK`, a foreign key) leaves no
+  person behind.
+- The children can come as two [list parameters](#parameter-rules) side by side, as here; as fixed fields
+  (`VALUES ('email', :email), ('phone', :phone)`); or as one JSON text, `json_to_recordset(CAST(:contacts AS json))`
+  - though its contents aren't checked by parameter rules, only by the database.
+- The answer is a page of the rows `RETURNING` gives (the page size), however many were written.
+- MySQL, MariaDB and SQLite don't allow an `INSERT` inside a `WITH`. On a database with stored procedures, a saved
+  `CALL register_person(:full_name, ...)` does the same in one call.
+- Send an [`Idempotency-Key`](#retrying-a-write-idempotency-key) with it, so a form submitted twice registers once.
+
 ### Retrying a write: `Idempotency-Key`
 
 A client whose write timed out, or whose connection dropped, doesn't know whether it ran. Sent with an
@@ -1979,7 +2008,7 @@ tag.
 | `DELETE /api/v1/queries/{name}/versions/{n}` | Delete one version; see [Drafts and publishing](#drafts-and-publishing) for what happens to the published one. |
 | `POST /api/v1/queries/{name}/publish` | `{"version": n}`: publish a draft, or an older version to roll back. |
 | `POST /api/v1/queries/{name}/unpublish` | Stop serving it; every version is kept. |
-| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables. |
+| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection; each join's `left` is the table its condition joins to. And what it does with them: `columns` (the columns read from each table), `parameters` (where each bound parameter is used: its clause and the condition, as written), `outputs` (each result column traced to the `table.column`s it comes from, or the `expression` computing it), `ctes` (each with what it reads), `reads` (what the statement reads outside its CTEs) and `clauses` (WITH, SUBQUERY, JOIN, WHERE, GROUP BY, HAVING, WINDOW, UNION, DISTINCT, ORDER BY, LIMIT). Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables; a part that can't be told is empty. |
 | `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. A run of a version with `record_parameters` on carries `parameters`, the values it was bound with (text cut at 200 characters); no run keeps them otherwise ([Data protection](DATA_PROTECTION.md)). |
 | `GET /api/v1/queries/{name}/stats` | Its figures from every run counted, by the hour: `runs`, `errors`, `avg_duration_ms`, `max_duration_ms`, `avg_rows` (per successful run), `last_run_at`, `days` (runs and errors per day, in the server's time zone), `last_24_hours`, and `since`, the first hour counted. `version` for one version; every version without it. History keeps each version's newest runs (`QUERYAPIGATE_HISTORY_LIMIT`, 50) or a sample of them (`QUERYAPIGATE_HISTORY_SAMPLE_RATE`), so totals are read here, not from it: every run is counted, sampled out or not, served by Python or a data plane. Kept 400 days; counting starts at the upgrade to 0.55, from the runs history held then. |
 | `GET /api/v1/queries/{name}/metrics` | Its figures over `window` - `24h` (the default), `7d`, `30d` or `90d` - what the Console's Metrics tab draws: a `summary` (`runs`, `errors`, `availability` in percent, `avg_ms`, `max_ms`, `p50`, `p75`, `p90`, `p95`, `p99`, `avg_rows`, `rows`), a `series` with every hour (24h, 7d) or day (30d, 90d) of the window - `at`, its start on the server's clock, and the same figures - `versions` (runs a point of each version, with every version), the top 20 `callers` and `other_callers`, and `sources`: runs by the door they came through (`rest`, `mcp`, `export`, `dataplane`). Percentiles are read from latency buckets - within a quarter of the true value, never above `max_ms`. `detail_since` is the first hour with latency and callers: hours counted before the upgrade to schema 24 have totals only. `version` for one version; every version without it. |
@@ -3483,7 +3512,7 @@ label, and signed-in users under one `jwt`, so no person's name is a label.
   an MCP tool call is never cached). A call counts once the query is found, so a name a caller makes up never becomes
   a label; one refused before that (no key, the client's or key's rate limit) counts only in
   `queryapigate_requests_total`. One series per saved query, status and cache result. The Console's Home and a
-  query's Flow tab draw their traffic and cache hit rates from it.
+  query's Flow Diagram tab draw their traffic and cache hit rates from it.
 - `queryapigate_rows_returned_total` - total rows actually returned, by connection, dialect and the calling
   key's name: the trimmed page for a paged query, or however many rows made it out of a streaming export
   before it finished or failed partway through (a partial count on failure is still counted - that data
@@ -5261,14 +5290,17 @@ listed as a tool with `readOnlyHint: false` and `destructiveHint: true`. `execut
 - **`max_affected_rows`** (default 1) - the write runs in a transaction, rolled back when it changed more rows
   (`too_many_rows_affected`, nothing changed). On MySQL, keep these queries on InnoDB tables: a MyISAM table can't be
   rolled back.
-- What it returns (`RETURNING`) is masked like any read. Every request is kept 30 days (`GET /api/v1/write-requests`);
+- What it returns (`RETURNING`) is masked like any read. Every request is kept 30 days (`GET /api/v1/write-requests`, with `counts`: how many are in each status);
   the run is in history with `request` and `approved_by`; approvals and rejections are in the audit log.
 - `QUERYAPIGATE_CONSOLE_URL` (`https://data.example.com`) makes `approve_at` a full link; without it, it's the Console
   path.
 - **In the Console:** **Observability → Approvals**, with a count of the writes waiting on the tab, and on
-  **Observability** in the sidebar while no alert is open; the link an agent is given opens its request there - the
-  agent, the SQL, the exact arguments, the row ceiling, when it expires - with **Approve** and **Reject** (and a
-  reason). The `writes_awaiting_approval` alert says when writes are waiting, and the Agents screen counts each
+  **Observability** in the sidebar while no alert is open. Tabs by status with their counts (`?status=`), narrowed to
+  one agent or tool (`?agent=`, `?query=`); each row has the agent (flagged when it is the shared admin key or an
+  administrator's token), the tool and what it changes, the arguments, and the time left or what became of it. The
+  link an agent is given opens its request there - where it stands, who asked, what it changes and the row ceiling,
+  the SQL with the arguments read in place, each argument against its rule, what happened when - with **Approve** and
+  **Reject** (and a reason). The `writes_awaiting_approval` alert says when writes are waiting, and the Agents screen counts each
   agent's write requests by how they ended.
 - **Four eyes:** a write is never approved by the credential that asked for it (`own_write`) - give agents their own
   keys. An agent with 100 writes waiting is refused more (`too_many_pending_writes`).
@@ -5326,13 +5358,16 @@ answer. The first text block stays pure JSON. A caller-supplied `page_size` smal
 The OAuth settings are under [Sign-in for AI clients](#sign-in-for-ai-clients-oauth).
 
 These show up as a read-only "MCP server" section on the Console's Settings screen (BACKLOG #54) - the effective
-value and whether it's the default, same as every other setting there. The Console also has a dedicated **MCP**
-screen (in the sidebar) for the operational view, in three tabs: **Connect a client** shows the URL and header a
-client needs, **Reachability → Check now** tries a TCP connection to that port on `127.0.0.1` (only when asked -
-`GET /api/v1/mcp/status`), and **Tools** lists what `tools/list` returns in the current workspace
-(`GET /api/v1/mcp/tools`). Both are worked out by the
-REST server: the check only says whether *something* listens on that port on the same host, and the settings shown
-are the REST server's - an MCP process started with different variables isn't reflected. See
+value and whether it's the default, same as every other setting there. The Console also has a dedicated **MCP
+server** screen (in the sidebar) for the operational view. Above its tabs, a strip: the URL clients connect to, how
+agents sign in, the row cap and whether tools can write (`GET /api/v1/mcp/server`), and **Check now**, which connects to
+the MCP port on `127.0.0.1` and asks its `/health` for the version (only when asked - `GET /api/v1/mcp/status`). Then
+three tabs: **Overview** (agents' calls over 24 hours, 7 or 30 days, why calls failed, the tools by collection),
+**Tools** (what `tools/list` returns in the current workspace, `GET /api/v1/mcp/tools` - or, with **See as**, to one
+key or role, `GET /api/v1/api-keys/<name>/mcp-tools` and `/roles/<name>/mcp-tools` - each opening to its typed
+arguments and result columns) and **Connect a client** (snippets for Claude Code, an mcpServers file, VS Code and
+curl). All are worked out by the REST server: the check only reaches the same host, and the settings shown are the
+REST server's - an MCP process started with different variables isn't reflected. See
 [Check the MCP server from the Console](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/27-check-the-mcp-server-from-the-console.md).
 
 
@@ -5761,9 +5796,12 @@ history and audit entries still name it - but a later `load` brings the examples
   `payment.rental_id`/`staff_id`, `staff.store_id` and `address.customer_id` are all real foreign keys, not just
   similarly-named columns. `category` has a primary key and no foreign key into it from anywhere - a deliberate
   contrast, a plain lookup table rather than something joined into the example queries.
-- **Query flow diagram** (API Repository → `example_all_rentals` → Access → Query flow): a real node-link diagram of all
+- **Query flow diagram** (API Repository → `example_all_rentals` → SQL → Query flow): a real node-link diagram of all
   six tables and five joins that query's SQL actually touches (`rental` → `film`/`customer`/`payment` →
-  `staff` → `store`), built from real SQL parsing, not a text-search guess.
+  `staff` → `store`), each table with the columns read from it, each join with its condition, and the result
+  columns traced back to them - built from real SQL parsing, not a text-search guess. Point at `customer` in Result
+  columns: it lights `customer.first_name` and `last_name`, the two it is made from. `example_top_films` shows a
+  subquery, a window and where its two parameters are used.
 - **Table-scoped autocomplete**: in the API Designer against the `examples` connection, type `r.` or `f.` after
   `FROM rental r JOIN film f ON f.film_id = r.film_id` - a popup of that table's real columns.
 - **Real SQL pretty-printing**: the SQL tab of any of these queries (its Query section) shows a real,
@@ -5853,10 +5891,10 @@ SQL editor, the demo video and the architecture.
 <p align="center">
   <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png">
     <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png"
-         alt="The MCP server screen: your saved queries listed as tools an AI agent can call over MCP, each marked read-only with its parameters and description and a 30-day MCP-activity column; above the list, the connect-a-client config snippet with the MCP server URL and X-API-Key header, and a reachability check" width="820">
+         alt="The MCP server screen on its Tools tab: above the tabs, a strip with the URL clients connect to, the process checked and running with its version, how agents sign in, the row cap and writes; below, a See as choice and your saved queries listed as tools an AI agent can call over MCP, each with its kind, read-only, its parameters (required ones starred), description and a 30-day MCP-activity column - one opened to its typed arguments and result columns, with Open in API Repository" width="820">
   </a>
   <br>
-  <sub>MCP server: your saved queries as governed tools for AI agents - read-only by default, with the connect snippet and a reachability check, the same identity, masking and audit as every other caller.</sub>
+  <sub>MCP server: your saved queries as governed tools for AI agents - seen as any key or role would see them, each opened to what an agent is told, with the same identity, masking and audit as every other caller.</sub>
 </p>
 
 <p align="center">
@@ -5878,7 +5916,7 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="25%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png" alt="The API Repository: one collection's saved queries, headed by its name, query count and a menu with its keys, Postman export and Rename, beside the selected query's one-line header, its connection, author and tags, a strip of run figures with a seven-day sparkline, the Run, SQL, History, Metrics, Access, Flow, Cache and Connect tabs, and the GET /q/ request row">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-queries.png" alt="The API Repository: one collection's saved queries, headed by its name, query count and a menu with its keys, Postman export and Rename, beside the selected query's one-line header, its connection, author and tags, a strip of run figures with a seven-day sparkline, the Run, SQL, History, Metrics, Access, Flow, Cache, Limits, Lifecycle and Connect tabs, and the GET /q/ request row">
 </a>
 <br><sub>Every saved query becomes a documented REST endpoint - grouped into collections</sub>
 </td>
@@ -5907,9 +5945,9 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/audit-log.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/audit-log.png" alt="Audit log screen listing every administrative change - saved queries, roles and API keys created or updated - with an action filter and search box">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/audit-log.png" alt="Audit log screen: whether the hash chain is intact, tiles for what to look at first, filters for window, area, action, sign-in and person, and every administrative change grouped by day - one opened to its fields before and after">
 </a>
-<br><sub>A durable audit log of every configuration change, filterable by action, actor and target</sub>
+<br><sub>A tamper-evident audit log of every configuration change, filterable by area, action, actor and target</sub>
 </td>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/metrics.png">
@@ -5924,16 +5962,28 @@ SQL editor, the demo video and the architecture.
 <tr>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow.png" alt="A saved query's Flow tab in full view: a card per lane, left to right - its roles, with a dashed line to each key made from them and a solid one to signed-in users; who calls it (API keys, signed-in users, an agent, administrators), each with its runs in the last 24 hours; its REST endpoint and MCP tool with theirs; what applies on the way, green when on and dashed when off (authentication, rate limits, IP allow-list, masking); the API itself with its runs and p95; its response cache, with its hit share; the database it reads, and the tables, each joined to the database it's in; and, as runs come in, dots travelling the lines from caller to database, a red one for a run that failed">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow.png" alt="A saved query's Flow Diagram tab in full view, the query's name and tabs in the top bar: a board of same-size boxes on a dotted grid, each lane's colour down its boxes' edge, left to right - its roles, with a dashed line to each key made from them and a solid one to signed-in users; who calls it (API keys, signed-in users, an agent, administrators), each with its runs in the last 24 hours; its REST endpoint and MCP tool with theirs; what applies on the way, dashed and labelled off when it isn't applied (authentication, rate limits, IP allow-list, masking); the API itself with its runs and p95; its response cache with its hit share, the line into it labelled with its TTL; the database it reads, the line into it labelled with its dialect; and its tables. Curved lines join the lanes, with dots travelling them as runs come in. Zoom, Fit, Grid, Live and exit full view buttons sit at the board's bottom right, and a minimap of the whole flow, the part in view framed, at its bottom left; beside it, the Inspector, which can be hidden to a rail, shows the rate limits box picked: applied to this API, its details, then lists that fold under their titles with a count - the query's own limits for every caller, and each caller's rate limit - the boxes it is joined to and Open in API Keys">
 </a>
-<br><sub>A query's Flow, in full view: everything the API touches, from the roles and keys that can call it to the tables it reads - with the last 24 hours on every box, and its runs live along the lines</sub>
+<br><sub>A query's Flow, in full view: everything the API touches, from the roles and keys that can call it to the tables it reads - the last 24 hours on every box, its runs live along the lines, and the box picked in the Inspector</sub>
 </td>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog.png" alt="API Catalog: every saved query as a row of one wide table - identifier, an eye under Details that opens its flow in a popup, status, description, tags, collection and who it is granted to, and more columns to the right - with a search box, a Columns chooser, Download CSV and Download JSON, and a summary row under the columns">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog.png" alt="API Catalog: every saved query as a row of one wide table - identifier, an eye under Details that opens its flow in a popup, status, description, tags, collection and who it is granted to, and more columns to the right - with a search box, Filters, a Columns chooser, Download CSV and Download JSON, and a summary row under the columns">
 </a>
 <br><sub>API Catalog: every API in one searchable table, with the columns you choose, each one's flow a click away, and a CSV or JSON of what is shown</sub>
 </td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="50%">
+<a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog-filters.png">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-catalog-filters.png" alt="API Catalog's Filters open: Status set to Published (3) and Collection to examples-reporting (3), with Connection, Type, Tag, MCP, Checks, Last used and Examples beside them, each option counting the APIs it would leave, and Clear filters; under the toolbar the two filters set as removable chips, and the table down to 3 of 13 APIs">
+</a>
+<br><sub>API Catalog's Filters: status, collection, connection, tag, MCP, checks and last use - each option counted, the filters set as chips and kept in the URL, to share a filtered catalog</sub>
+</td>
+<td width="50%"></td>
 </tr>
 </table>
 
@@ -5967,13 +6017,19 @@ SQL editor, the demo video and the architecture.
 
 <table>
 <tr>
-<td width="50%">
+<td width="33%">
+<a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/new-collection.png">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/new-collection.png" alt="The New collection screen: a name, with the collections that exist as chips to add to instead; its queries picked from a table - each with its description, connection, the collection it is in now and whether it is published - with a search box, All, In no collection and Chosen filters and a box to choose all shown; Who can call it, listing the API keys and roles to grant it, one key and one role ticked; who gains or loses access from the move; and a summary beside them of the name, queries, connections, the collections they leave and who it is granted to">
+</a>
+<br><sub>New collection: pick its queries from a searchable table and grant it to keys and roles in the same step</sub>
+</td>
+<td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/collections-move.png">
 <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/collections-move.png" alt="The Move to a collection drawer: choosing a collection previews which API keys will gain access to the query and which will lose it, and which roles will include it">
 </a>
 <br><sub>Collections: grant a key a whole group of queries - and see exactly which keys gain or lose access before a query moves</sub>
 </td>
-<td width="50%">
+<td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/caching.png">
 <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/caching.png" alt="Caching screen: response cache backend, entry count, hit rate, hits and misses, and the list of saved queries with a cache_ttl set, each with a 30-day activity sparkline">
 </a>
@@ -5992,15 +6048,43 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/query-limits.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/query-limits.png" alt="A saved query's Limits tab: its own limits for every caller - runs at once, a rate limit of 600 a minute with a burst of 20 - with the query's head showing Cached 60s and Limited, and Cache, Limits and Lifecycle as tabs of their own">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/query-limits.png" alt="A saved query's Limits tab, its sections down the left - This query, Per caller, Traffic - and This query open: its own limits for every caller - 4 runs at once, a rate limit of 600 a minute with a burst of 20, presets, and the limits read back in words - with the query's head showing Cached 60s and Limited">
 </a>
-<br><sub>A query's own limits, for every caller: runs at once and a rate limit with its burst</sub>
+<br><sub>A query's own limits, for every caller: runs at once and a rate limit with its burst, read back in words</sub>
 </td>
 <td width="33%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/security-posture.png">
 <img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/security-posture.png" alt="Security posture: a score and grade, then the checks to fix - personal data a saved query returns unmasked, the shared admin key, no server-wide rate limit, keys that never expire - each with what it found and what to change, a database account to check yourself, and the passing checks folded away">
 </a>
 <br><sub>Security posture: what could be safer, check by check, with what it found and what to change - and a score</sub>
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="50%">
+<a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/query-lifecycle.png">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/query-lifecycle.png" alt="A saved query's Lifecycle tab, its sections down the left - Versions, Retire, Who calls it - and Retire open: Deprecated ticked, since today, a sunset 90 days away with when it stops answering, example_revenue_by_category to use instead, and the Deprecation, Sunset and Link headers every answer would carry">
+</a>
+<br><sub>Retiring a query: a sunset and a successor, and the headers its callers will get - worked out as you type</sub>
+</td>
+<td width="50%">
+<a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/query-connect.png">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/query-connect.png" alt="A saved query's Connect tab, its sections down the left - Endpoint, curl, Code, CLI export, MCP - and Endpoint open: GET and its URL with Copy URL, how to sign in, the formats, paging, a table of its parameters with their types and examples, the headers worth reading, and the OpenAPI command for a client generator">
+</a>
+<br><sub>A query's endpoint, described: URL, parameters, formats, paging and headers - then curl, code, the CLI and MCP</sub>
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="100%">
+<a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow-sql.png">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/saved-query-flow-sql.png" alt="A saved query's SQL tab with Query flow open: lanes left to right - Tables, rental and film, each with the columns the query reads from it; Joins and parameters, the join of rental and film on f.film_id = r.film_id, and the parameters top_n and category, each with its type and where it is used (WHERE rank &lt;= :top_n, WHERE f.category = :category); The query, with its shape - subquery, filters, groups, window, sorts; and Result columns, each with its type and where it comes from (from film.title) or what computes it (= COUNT(*)). The category result column is pointed at: it, the query, the join and film are lit, film's category column highlighted, and the rest dimmed">
+</a>
+<br><sub>Query flow: the tables and the columns read from each, the joins and where each parameter is used, and every result column traced back to its source - point at one to light the way it is made</sub>
 </td>
 </tr>
 </table>
@@ -6032,7 +6116,7 @@ SQL editor, the demo video and the architecture.
 <tr>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/integrations.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/integrations.png" alt="Integrations, Data sources tab: a card per database in its brand colours - PostgreSQL, MySQL and MariaDB, MongoDB, ClickHouse, SQLite, DuckDB, Trino, H2 and JDBC - each with the connections already made to it, Add another or Connect, and a guide; tabs above for what is connected, connecting an app, AI agents, events, sign-in, scale and monitoring">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/integrations.png" alt="Integrations, Data sources tab: a card per database in its brand colours - PostgreSQL, MySQL and MariaDB, MongoDB, ClickHouse, SQLite, DuckDB, Trino, H2 and JDBC - each with the connections already made to it, Add another or Connect, and a guide; tabs above for what is connected, connecting an app, AI agents, events, delivery, sign-in, secrets, scale and monitoring">
 </a>
 <br><sub>Integrations: what the gateway is connected to and what it can be, each with a form that writes the settings and a guide</sub>
 </td>
@@ -13521,8 +13605,9 @@ Open **<http://127.0.0.1:5000/console>**. Two things worth noticing right away:
 
 From there, the same tabs work as they would for a query you wrote yourself: **Run**, **SQL** (the query text),
 **History** (every run, seeded or real), **Metrics**, **Access** (which of the five keys and roles can reach this
-specific query, and its query flow), **Cache** (for the dashboard scenario's `cache_ttl=30` queries) and **Connect**
-(copy-pasteable curl and CLI commands, and the query as an MCP tool). Visit **Access map** (a tab of **Access**, in the sidebar) to see all
+specific query, and its query flow), **Cache** (for the dashboard scenario's `cache_ttl=30` queries: its TTL, hit rate
+and what is cached now), **Limits**, **Lifecycle** (its versions, and retiring it) and **Connect** (the endpoint
+described, copy-pasteable curl, Python, JavaScript, Java and CLI commands, and the query as an MCP tool). Visit **Access map** (a tab of **Access**, in the sidebar) to see all
 five keys and every query they reach laid out at once - the fastest way to build intuition for how
 `connections`/`queries`/`collections` grants actually compose, before designing your own.
 
@@ -15176,10 +15261,16 @@ runs - those are the [run history](../documentation/API.md#run-history).
 
 ## Read it
 
-In the Console: **Observability → Audit log** - newest first, with an action filter and a search box over actor,
-target and time. **Export** downloads what's shown as JSON.
+In the Console: **Observability → Audit log** - newest first, grouped by day. Narrow it to the last 24 hours, 7 or
+30 days, to an area (connections, saved queries, keys and roles, administrators and sign-in, ...), an action, a
+person, how they signed in, or text over actor, target and time - all kept in the URL, so a filtered view can be
+shared. Tiles count what to look at first: changes made with the shared admin key or on an open server (no one person
+named), removals, and refused sign-ins. Each row says how its actor signed in and links to its target while it still
+exists; it opens to every field before and after, its place in the hash chain, and **Everything on** its target or
+**by** its actor. For a server-wide role, a line above says whether the hash chain is intact (as `queryapigate audit
+verify` checks it) and where the log is streamed. **Export JSON** and **Export CSV** download what's shown.
 
-[![The Audit log: newest first, each row with its time, actor, action and target, an action filter and a search box above](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/audit-log.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/audit-log.png)
+[![The Audit log: a line saying the hash chain is intact, tiles for changes, the people who made them, changes with the shared admin key, removals and refused sign-ins, filters for window, area, action, sign-in and person, and entries grouped by day - each with its time, who and how they signed in, the action, the target and the change, one opened to its fields before and after beside its place in the hash chain](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/audit-log.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/audit-log.png)
 
 *Observability → Audit log.*
 
@@ -16117,69 +16208,98 @@ Source: https://queryapigate.com/Guide.dc.html?g=27-check-the-mcp-server-from-th
 without installing an MCP client.
 
 `queryapigate mcp` is a separate process from the server that serves the Console, so the Console can't know about it
-on its own. The **MCP** screen in the sidebar asks on request - and lists the tools a client would see. It has four
-tabs: **Overview**, **Connect a client**, **Reachability** and **Tools**. A link can open one: `/console/mcp?tab=tools`.
+on its own. The **MCP server** screen in the sidebar asks on request - and lists the tools a client would see. Above
+its tabs, a strip of facts about the server; then three tabs: **Overview**, **Tools** and **Connect a client**. A link
+can open one: `/console/mcp?tab=tools`.
 
 ## What the MCP screen shows
 
-[![The MCP server screen on its Tools tab, beside the Connect a client and Reachability tabs: the tools a client sees - each saved query with its kind, parameters, description and MCP activity](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)
+[![The MCP server screen on its Tools tab: the strip above - the URL clients connect to, the process running with its version, how agents sign in, the row cap, writes - then See as, and the tools a client sees, one opened to its typed arguments and result columns](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp.png)
 
-*The MCP screen's Tools tab.*
+*The MCP screen's Tools tab, one tool opened.*
 
-**Overview** - the screen opens on it: the tools by collection, with the roles and keys each collection is granted
-to; which collections agents called most in the last 24 hours, as ranked bars with the total; the published saved
-queries taken off MCP (served at `/q/`, hidden from agents); and each tool with how many agents called it - opened,
-which ones, how often and when they last called. It reads the tools list, the collections and the agent usage report
-(**Agents**, under Observability, has the rest).
+**The strip** - where clients connect (`QUERYAPIGATE_MCP_RESOURCE_URL` when set, else this host on
+`QUERYAPIGATE_MCP_PORT`, with **Copy**), the process, how agents sign in (an API key, or OAuth as well when it's set up),
+how many rows a result holds (`QUERYAPIGATE_MCP_MAX_ROWS`) and whether tools can write (`QUERYAPIGATE_ALLOW_WRITES`).
+**Settings →** opens Settings → MCP server, where each value says whether it comes from the environment or the default.
 
-**Connect a client** - the config an MCP client needs: the server's URL and a scoped API key as the `X-API-Key`
-header - the same one-entry snippet you paste into Claude Desktop's config.
-
-> The MCP server's own *settings* stay under **Settings → MCP server**, read-only: `QUERYAPIGATE_MCP_PORT` (default
-> `5001`) and `QUERYAPIGATE_MCP_MAX_ROWS` (default `200`), with whether each comes from the environment or the
-> default. These are the values the *Console's* server was started with - start both processes with the same
-> variables (one `.env` file for both is easiest), or the reachability check uses the wrong port.
-
-**Reachability → Check now** - tries a TCP connection to that port on `127.0.0.1`. It runs only when you press the
-button, never on its own. Verified both ways:
+**The process → Check now** - connects to the MCP port on `127.0.0.1` and asks its `/health`. It runs only when you
+press the button, never on its own. It says one of:
 
 | | Result |
 |---|---|
 | No MCP server running | *Not reachable on port 5001* |
-| `queryapigate mcp` running on `QUERYAPIGATE_MCP_PORT=5061` (and the Console's server started with the same) | *Reachable on port 5061* |
+| `queryapigate mcp` running | *Running, v0.60.0* - and, when that differs from the Console's server, *the Console runs v...* |
+| Something else on that port | *Something else answers on port 5001* |
 
-**Tools** - what `tools/list` returns for the admin key: each tool's name, kind (*saved query* or *ad-hoc*), parameters
-and description. Write queries never appear - they aren't exposed over MCP - so a query you expected but don't see
-here is probably a write.
+> These are the values the *Console's* server was started with - start both processes with the same variables (one
+> `.env` file for both is easiest), or the check uses the wrong port.
+
+[![The MCP server screen's Overview: agents' calls over the last 24 hours as tiles - calls, failed or refused, rows read, masked results, ad-hoc SQL, write requests - why calls failed, the tools by collection beside the most used, and the agents using each tool](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp-overview.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/mcp-overview.png)
+
+*The Overview.*
+
+**Overview** - the screen opens on it. Over the last **24 hours**, **7 days** or **30 days**: agents' calls as tiles
+(calls and by how many agents, failed or refused, rows read, results masking changed, ad-hoc SQL, write requests),
+why calls failed or were refused (each error code with its count); the tools by collection, with the roles and keys
+each collection is granted to; which collections agents called most, as ranked bars; the published saved queries taken
+off MCP (served at `/q/`, hidden from agents); and each tool with how many agents called it - opened, which ones, how
+often and when they last called. It reads the tools list, the collections and the agent usage report (**Agents**,
+under Observability, has the rest).
+
+**Tools** - what `tools/list` returns: each tool's name, kind (*saved query* or *built in*, and *read-only* or a write
+- *writes, approved* or *inserts*), its parameters (required ones starred), description and MCP activity. Click a tool
+for what an agent is told of it: its arguments, typed, required or optional, with their descriptions; its result's
+columns and their types (once the query has run, so its columns are known); and **Open in API Repository**.
+
+**See as** (for a role that can read keys and roles) shows the tools one agent gets instead of every tool: *An agent
+using API key* lists what that key's grants reach - `list_tables`, `describe_table` and `execute_sql` only with a
+`connections` grant - and *An agent signed in with role* what an OAuth caller with that role gets. It is in the URL
+(`?tab=tools&as=key:partner`), so it can be shared. An inactive or expired key, or one used from an address it
+doesn't allow, is refused before it lists anything.
+
+**Connect a client** - four steps: run `queryapigate mcp`; give the agent an identity - its own API key, or sign-in
+through your identity provider when OAuth is on (it names the issuer, the scope and the role the agent gets); add the
+server to a client - a snippet for **Claude Code** (`claude mcp add --transport http ...`), an **mcpServers JSON** file,
+**VS Code** (`.vscode/mcp.json`) or **curl** (a `tools/list` call), with this server's URL and a placeholder where the
+key's secret goes; and check it. Clients change how they add a remote server between versions, so if a snippet doesn't
+match yours, its own docs say where the URL and header go.
 
 ## The same over the API
 
 ```bash
 curl http://127.0.0.1:5000/api/v1/mcp/status -H 'X-API-Key: demo-key'
-# {"reachable": true, "port": 5061}
+# {"reachable": true, "port": 5001, "version": "0.60.0"}
+
+curl http://127.0.0.1:5000/api/v1/mcp/server -H 'X-API-Key: demo-key'
+# {"port": 5001, "resource_url": null, "oauth": false, "max_rows": 200, "writes": false, ...}
 
 curl http://127.0.0.1:5000/api/v1/mcp/tools -H 'X-API-Key: demo-key'
 # {"items": [{"name": "example_film_lookup", "description": "One film and how it is doing - for a partner integration",
-#             "kind": "saved query", "params": ["film_id"], "read_only": true}, ...,
-#            {"name": "execute_sql", "kind": "ad-hoc", ...}]}
+#             "kind": "saved query", "query": "example_film_lookup", "params": ["film_id"],
+#             "parameters": [{"name": "film_id", "type": "integer", "required": true, "description": null}],
+#             "columns": [...], "read_only": true, "destructive": false, "approval": false}, ...,
+#            {"name": "execute_sql", "kind": "ad-hoc", "query": null, ...}]}
+
+curl http://127.0.0.1:5000/api/v1/api-keys/example-partner/mcp-tools -H 'X-API-Key: demo-key'
+# the same, as an agent using that key is listed them; /api/v1/roles/<name>/mcp-tools for a role
 ```
+
+`/mcp/status`, `/mcp/server` and `/mcp/tools` need the `observe` capability; a key's or role's tools need
+`access.read`, as reading the key or role does.
 
 ## What "reachable" does and doesn't mean
 
 - **Same host only.** The check connects to `127.0.0.1`. If the MCP server runs in another container or on another
-  machine, it reports *Not reachable* even when it's fine. In Docker Compose, check it from its own container instead.
-- **A port, not a protocol.** *Reachable* means something accepts connections on that port - not necessarily
-  `queryapigate mcp`. For a real check, ask the MCP process itself: it serves `/health` on its own port.
+  machine, it reports *Not reachable* even when it's fine. In Docker Compose, check it from its own container instead:
 
   ```bash
-  curl http://127.0.0.1:5061/health
-  # {"status": "ok", "version": "0.13.0"}
+  curl http://127.0.0.1:5001/health
+  # {"status": "ok", "version": "0.60.0"}
   ```
 
-- **The tool list is the admin key's.** A scoped key sees fewer tools - only what its grants reach, and `list_tables`/
-  `execute_sql` only with a `connections` grant. To see exactly what an agent's key gets, list the tools with that
-  key from an MCP client (see [Let an AI agent call your saved queries via MCP](24-let-an-agent-call-your-queries-via-mcp.md)),
-  or call `GET /catalog` with it - the saved-query part matches, writes aside.
+- **Running, not serving every client.** *Running* means `queryapigate mcp` answers its `/health` on this host - not
+  that a client elsewhere can reach the URL in the strip through your network, proxy or TLS.
 
 ## Seeing MCP traffic
 
@@ -16669,7 +16789,7 @@ name, parameters and a dated output path filled in - copied from the Console ins
 
 ## Step 1: Open the query's CLI command
 
-**API Repository → (the query) → Connect → CLI**. For `example_rentals_since` from the
+**API Repository → (the query) → Connect → CLI export**. For `example_rentals_since` from the
 [example APIs](05-try-the-built-in-example-apis.md):
 
 ```bash
@@ -16679,21 +16799,23 @@ queryapigate export 'example_rentals_since' \
   --out '/exports/example_rentals_since_{date}.csv'
 ```
 
-**Copy command** puts it on the clipboard.
+The copy button at its top right puts it on the clipboard.
 
-[![example_rentals_since in API Repository with Connect open on CLI: queryapigate export 'example_rentals_since' --param 'since=2000-01-01' --format csv --out '/exports/example_rentals_since_{date}.csv'](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)
+[![example_rentals_since in API Repository with Connect open on CLI export: queryapigate export 'example_rentals_since' --param 'since=2000-01-01' --format csv --out '/exports/example_rentals_since_{date}.csv'](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-31-cli-tab.png)
 
-*Connect → CLI for `example_rentals_since`.*
+*Connect → CLI export for `example_rentals_since`.*
 
 How each line is built:
 
-- **`--param`** - one per parameter a caller supplies. A parameter with a `default` shows that default (`since`
-  above); one without shows a placeholder such as `'film_id=<film_id>'`, and the tab reminds you to replace it.
+- **`--param`** - one per parameter the call needs: every required one, and an optional one with an `example` or a
+  `default`. Its value is the parameter's own example, default or first allowed value (`since` above), or a number's
+  minimum; a required text parameter with none of those shows a placeholder such as `'title=YOUR_TITLE'`, and the
+  section reminds you to replace it.
   Parameters filled from a signed-in user's token (`from_claim`) are left out - there's no token on the command line.
 - **`--format csv`** - change it to `tsv`, `ndjson` or `parquet` if you prefer.
 - **`--out`** - `/exports/<name>_{date}.csv`; `{date}` becomes today's date (`YYYY-MM-DD`) when it runs.
 
-The tab is for the **published** version. On a draft or an older version it says so instead - `queryapigate export`
+The section is for the **published** version. On a draft or an older version it says so instead - `queryapigate export`
 always runs the published one.
 
 ## Step 2: Run it where the store is
@@ -16713,7 +16835,7 @@ so the file outlives the container).
 ## The same, for curl
 
 **curl**, beside it under **Connect**, gives the equivalent HTTP request - the same parameters, against `/q/<name>` with an API
-key. For an export, add `stream=true` so the whole result comes back in one response instead of a page:
+key - in any format; **Code** gives it in Python, JavaScript or Java. For an export, add `stream=true` so the whole result comes back in one response instead of a page:
 
 ```bash
 curl 'http://127.0.0.1:5000/q/example_rentals_since?since=2026-10-01&stream=true&format=csv' \
@@ -19024,11 +19146,17 @@ curl 'http://127.0.0.1:5000/api/v1/usage/agents?hours=1' -H 'X-API-Key: demo-key
 - An agent is an API key, or a signed-in user on the MCP server ([guide 46](46-let-ai-clients-sign-in-through-your-identity-provider.md)):
   each person's agents under their own name.
 
-In the Console: **Observability → Agents**, busiest first, a row opening to the agent's queries and statements.
+In the Console: **Observability → Agents**, over the last hour, 24 hours, 7 or 30 days. Tiles total the window -
+agents, calls, failed or refused, refused by a grant, rows read, writes waiting for a person - and each agent's row
+says who it signs in as (its own API key, a signed-in user, or a credential worth changing: the shared admin key, an
+administrator's token, none at all), and splits its failures into refused by its grant, called wrong, stopped by a
+limit and failed. A row opens to the agent: its key and how many tools it is listed, its calls across the window, the
+tools it used, its ad-hoc SQL, each failure code with what it means and what to do, its writes, and its latest calls.
+`?agent=` and `?window=` keep the view in the URL.
 
-[![The Agents screen: the agent rentals-assistant with 8 calls, 34 rows, none failed or masked, opened to its saved queries (example_film_lookup 3 times, example_top_films twice) and its most frequent ad-hoc statements](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-47-agents.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-47-agents.png)
+[![The Agents screen: tiles for 2 agents, 5 calls, none failed or refused, 31 rows read and 1 write waiting; the agent rentals-assistant, signing in with an API key, opened to its Overview - the key active and never expiring, listed 14 tools, its calls, rows and connection, and a bar chart of its calls across the last 24 hours - with side tabs for the tools it used, its ad-hoc SQL, failures, writes and latest calls](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-47-agents.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-47-agents.png)
 
-*Observability → Agents, one agent opened.*
+*Observability → Agents, one agent opened to its Overview.*
 
 ## Step 6: Be told when one reads far more than usual
 
@@ -19337,8 +19465,10 @@ close_ticket {"id": 2}
 ```
 
 Nothing has changed yet. The agent shows its user the link; it opens on the Console's **Approvals** screen
-(Observability → Approvals, with a count on the tab and on Observability in the sidebar): who asked, the query, the SQL, **the exact arguments**, at
-most how many rows, when it expires - **Approve**, or **Reject** with a reason the agent is told. Owners and admins
+(Observability → Approvals, with a count on the tab and on Observability in the sidebar): how long it has left, who
+asked, the query and what it changes, at most how many rows, the SQL with **the exact arguments** read in place (or as
+saved), each argument against its parameter's rule - **Approve**, or **Reject** with a reason the agent is told. The
+list has a tab per status with its count, and the request's own page says what became of it once decided. Owners and admins
 can decide (`writes.approve`); here, maria:
 
 ```bash
@@ -19346,9 +19476,9 @@ curl -X POST http://localhost:5098/api/v1/write-requests/wr_4cfa357ce998/approve
 # {"id": "wr_4cfa357ce998", "status": "approved", "decided_by": "maria", "decided_via": "token", ...}
 ```
 
-[![The Approvals screen with a write request open: support-bot asked to run close_ticket (version 1) on helpdesk, changing at most 1 row; the SQL UPDATE tickets SET status = 'closed' WHERE id = :id; exactly these arguments: id 2; when it was asked and when it expires; a Reason box, and Approve, Reject and Close](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-49-approval.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-49-approval.png)
+[![The Approvals screen with a write request open: waiting for a person, with the time it has left; support-bot, an API key, asked; the tool close_ticket version 1, which updates tickets on helpdesk, at most 1 row; the SQL UPDATE tickets SET status = 'closed' WHERE id = 2 with the argument marked; the argument id 2 against its rule, an integer of at least 1; when it was asked and when it expires; a Reason box, and Approve, Reject and Close](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-49-approval.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-49-approval.png)
 
-*The write waiting on the Approvals screen - the SQL, the exact arguments, Approve or Reject.*
+*The write waiting on the Approvals screen - the SQL with the exact arguments in place, Approve or Reject.*
 
 ## Step 5: It runs - that write, once
 
@@ -21617,10 +21747,12 @@ Grafana](35-wire-up-prometheus-and-grafana.md).
 
 ## 5. What agents did: the Agents screen
 
-**Observability → Agents** is the usage view for AI clients: what each agent called over MCP, in the recent window.
+**Observability → Agents** is the usage view for AI clients: what each agent called over MCP, in the recent window -
+who it signs in as, its calls and rows, and why its calls failed, split by kind. An agent opens to its calls across
+the window, the tools it used, its SQL, each failure explained, its writes and its latest calls.
 `GET /api/v1/usage/agents` backs it:
 
-[![The Agents screen: an agent with its calls, rows, failures and masked calls, opened to its saved queries and ad-hoc statements](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-47-agents.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-47-agents.png)
+[![The Agents screen: tiles totalling the window, each agent with who it signs in as, its calls, rows and failures, one opened to its Overview with a chart of its calls across the window](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-47-agents.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-47-agents.png)
 
 *Observability → Agents.*
 
