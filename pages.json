@@ -784,6 +784,14 @@
   "url": "Guide.dc.html?g=70-run-a-slow-query-as-a-job"
  },
  {
+  "key": "g=71-save-a-record-and-its-children-in-one-call",
+  "title": "Guide 71: Save a record and its children in one call",
+  "kind": "how-to",
+  "cat": "Queries",
+  "md": "how-to/71-save-a-record-and-its-children-in-one-call.md",
+  "url": "Guide.dc.html?g=71-save-a-record-and-its-children-in-one-call"
+ },
+ {
   "key": "p=the-data-plane-is-stable",
   "title": "The data plane is stable. Here is what that promises.",
   "kind": "blog",

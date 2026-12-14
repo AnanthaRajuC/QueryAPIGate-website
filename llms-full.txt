@@ -1770,6 +1770,8 @@ can be one saved query. On PostgreSQL, a writable CTE inserts the parent and han
 - MySQL, MariaDB and SQLite don't allow an `INSERT` inside a `WITH`. On a database with stored procedures, a saved
   `CALL register_person(:full_name, ...)` does the same in one call.
 - Send an [`Idempotency-Key`](#retrying-a-write-idempotency-key) with it, so a form submitted twice registers once.
+- On every database with transactions, and as plain `INSERT`s anyone can read: [query steps](#query-steps)
+  (experimental), several statements in one transaction.
 
 ### Retrying a write: `Idempotency-Key`
 
@@ -3916,6 +3918,141 @@ the last reported change.
 `queryapigate events` runs the queries itself, so it needs the main server's database drivers and network access;
 and on a `jdbc` or `h2` connection a change to any table re-runs every live query on it.
 
+## Query steps
+
+> **Experimental** ([ADR 0040](adr/0040-multi-query-transactions.md)): a version's steps, `returns`, `for_each` and
+> dotted values, lists of objects, the `step_rows` error, a run's steps in history, the steps in a query flow, plan
+> check or write request may change before it graduates. Not in Postman exports.
+
+A saved query version can hold **steps** in place of one `sql`: up to 16 statements on its connection, run in order in
+one transaction, and committed only if every step succeeds. Callers see one API, `POST /q/{name}`, as for any saved
+query. A form that saves a record and the rows that point at it - a person and their contacts, an order and its
+lines - is then atomic on PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, H2 and other JDBC databases, written as plain
+`INSERT`s.
+
+~~~json
+{
+    "name": "register_person",
+    "connection_name": "crm",
+    "description": "Register a person and their contacts",
+    "steps": [
+        {"name": "person", "returns": "one",
+         "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email) RETURNING id"},
+        {"name": "contacts", "for_each": "contacts", "as": "contact", "returns": "none",
+         "sql": "INSERT INTO person_contact (person_id, kind, value) VALUES (:person.id, :contact.kind, :contact.value)"},
+        {"name": "saved", "returns": "one",
+         "sql": "SELECT p.id, p.full_name, COUNT(c.kind) AS contacts FROM person p LEFT JOIN person_contact c ON c.person_id = p.id WHERE p.id = :person.id GROUP BY p.id, p.full_name"}
+    ],
+    "parameters": {
+        "full_name": {"type": "str", "required": true},
+        "email": {"type": "str", "pattern": "[^@]+@[^@]+"},
+        "contacts": {"type": "list", "min_items": 0, "max_items": 20,
+                     "items": {"kind": {"type": "str", "enum": ["phone", "address"]},
+                               "value": {"type": "str", "max_length": 200}}}
+    },
+    "publish": true
+}
+~~~
+
+`POST /q/register_person` with `{"params": {"full_name": "Asha Rao", "email": "asha@example.com", "contacts": [{"kind":
+"phone", "value": "+91 98450 00000"}]}}` answers with the `saved` step's row.
+
+**A step** has a `name` (unique in the version) and one statement in `sql`, and may have:
+
+| Field | What it does |
+|---|---|
+| `returns` | How many rows the step must give back: `one`, `many` (the default) or `none`. Another number rolls the call back with `409 step_rows`. A step whose row a later step uses is `one`. |
+| `for_each`, `as` | Runs the step once per item of a list-of-objects parameter, in order; `as` names the item in the SQL (`for_each`'s name by default). No items, no runs. |
+| `max_affected_rows` | The most rows the step may change; more, and the call is rolled back with `409 too_many_rows_affected`. |
+
+The version's `result` names the step whose rows the call answers with - the last step by default.
+
+**Values.** A step's SQL takes the call's parameters as `:full_name`, a column of an earlier `returns: one` step's row
+as `:person.id`, and the current item's field as `:contact.kind`. All are bound by the driver, never written into the
+SQL text. Each is checked when the version is saved: an earlier step must name the column in its `RETURNING` or
+`SELECT` list (`RETURNING *` can't be used this way), and an item field must be in the list's `items`. Parameter names
+can't start with `qag__`, which holds these values internally.
+
+**A list of objects** is a `list` whose `items` are field rules, each with the rules a parameter has. Each item is
+checked before anything runs: `contacts[1].kind must be one of: phone, address` is a `400`, and nothing is written.
+`min_items` can be `0` for such a list. Only a step's `for_each` takes one; a plain saved query refuses it.
+
+**The new id on MySQL.** MySQL has no `RETURNING` (MariaDB 10.5+, PostgreSQL, SQLite 3.35+ and DuckDB have), so the
+id comes from a step of its own, on the same connection and in the same transaction:
+
+~~~json
+{"name": "insert_person", "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email)", "returns": "none"},
+{"name": "person", "sql": "SELECT LAST_INSERT_ID() AS id", "returns": "one"}
+~~~
+
+On SQLite before 3.35, `SELECT last_insert_rowid() AS id` does the same.
+
+**The new id on H2 and other JDBC databases.** One statement can insert and give the id back as rows - read when the
+version is saved, as `RETURNING` is:
+
+| Database | The step that inserts the person and gives `person.id` |
+|---|---|
+| H2, DB2 | `SELECT id FROM FINAL TABLE (INSERT INTO person (full_name) VALUES (:full_name))` |
+| SQL Server | `INSERT INTO person (full_name) OUTPUT INSERTED.id VALUES (:full_name)` |
+| Oracle, or any with a sequence | a step `SELECT person_seq.NEXTVAL AS id FROM dual`, then the insert with `:person.id` |
+
+Each is checked as the insert it is: a caller without writes is refused it. H2, Oracle and DB2 give an unquoted
+column's name in capitals (`ID`); `:person.id` finds it all the same.
+
+**What a call does, and what it answers:**
+
+| What failed | Answer |
+|---|---|
+| a parameter or an item breaks a rule | `400`, before anything runs |
+| the caller may not write, or a step touches a table or a write the caller's grant doesn't allow | `403`, with `step`, before anything runs |
+| the database refuses a step (a constraint, a foreign key) | `500 query_failed`, with `step` - and `item`, when its items ran one by one |
+| a step gave back the wrong number of rows | `409 step_rows`, with `step` |
+| a step changed more rows than its `max_affected_rows` | `409 too_many_rows_affected`, with `step` |
+| the time ran out | `504 query_timeout`: each statement is held to the time limit, and the call stops between steps once the limit has passed |
+
+In every case nothing is changed.
+
+- **Batched items.** A `for_each` step that is a plain `INSERT ... VALUES (...)`, with `returns: none`, sends its
+  items as one multi-row `INSERT` - one round trip for all of them, which counts once the
+  database is across a network. If it fails, the error names the step but not the item.
+- **Checked as any saved query.** Each step is checked on each call against the server's write setting, the caller's
+  write permission (a key's `allow_writes`, or a `queries` grant with `"allow_writes": true` for this query),
+  `allowed_write_ops` and `allowed_tables`. Masking applies to the rows of the answer.
+- **One call is one run:** one rate-limit count, one [`Idempotency-Key`](#retrying-a-write-idempotency-key) (the
+  whole transaction runs once), one entry in run history listing each step's `name`, `rows` and `ms`, and a trace span
+  per step. It can run as an [async job](#async-jobs), and live queries are told about each step's write.
+- **Its own connection only:** `?connection_name=` naming another is refused (`connection_fixed`).
+- **On H2 and JDBC connections** autocommit is off for the call's transaction. A generic `jdbc` connection sends a
+  `for_each` step's items one by one - Oracle, say, has no multi-row `VALUES` - and, as for any of its statements,
+  holds them to no time limit of its own: the call stops between steps once the limit has passed. Agents can't write
+  through them over MCP (as for one statement), and their plans aren't checked; Query flow lists their steps, what
+  each writes and the links between them, without the SQL analysis.
+- **Isolation** is the database's default (READ COMMITTED on PostgreSQL, REPEATABLE READ on MySQL). On SQLite, a
+  steps transaction checks foreign keys (`PRAGMA foreign_keys=ON`), which SQLite otherwise leaves off. MySQL enforces a
+  foreign key written at table level, `FOREIGN KEY (person_id) REFERENCES person(id)`, and ignores one written inside a
+  column's definition.
+- **Not with** `cache_ttl`, `keyset` or `column_types`, and not streamed, paged by cursor, live or exported. A steps
+  query needs its `connection_name` - not ClickHouse, Trino or MongoDB - and uses only bound `:name` values, not
+  `{name}` text placeholders.
+- **Over MCP** a steps query is a tool, as any saved query is. One whose steps all read answers with its first page of
+  rows. One with a step that writes runs only as an agent's write
+  ([write tools](MCP.md#write-tools-agents-that-write-approved-by-a-person)): its author sets `agent_writes`, each
+  step that writes must be an `INSERT`, `UPDATE` or `DELETE` and nothing else (an `INSERT` alone for `"insert"`), and
+  the person approving sees every step, its SQL and the arguments. Each step that writes is held to its own
+  `max_affected_rows` - when it has none, to 1 row, or to its list's `max_items` for a `for_each` step; a query-level
+  `max_affected_rows` is refused. The write request has `steps` in place of `sql`, and `rows_affected` is every
+  writing step's rows together.
+- **Query flow** (`GET /api/v1/queries/{name}/versions/{version}/flow`) has each step's own flow under `steps` - with
+  `writes`, `for_each`, `as` and `gives` (the columns it gives back) - and `links`: each `:step.column` a later step
+  takes. **Plan check** (`POST .../plan`) explains each step that reads as the call runs it, a value from an earlier
+  step or an item bound to `'1'`; a step that writes isn't checked, and when every step writes it is `not_checked`.
+- **The Console** edits steps in New API and New version (What it runs: One statement or Steps): a card per step, and
+  under each the values it uses, linked to the earlier step or the list they come from. The SQL tab shows them
+  read-only, the Query flow a lane per step, the Query plan each step's check; the Run tab calls it with a JSON body (a
+  list of objects as a JSON array), and Approvals shows a write request's steps.
+
+A walkthrough: [Save a record and its children in one call](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/71-save-a-record-and-its-children-in-one-call.md).
+
 ## Async jobs
 
 > **Experimental** - new in this release ([ADR 0035](adr/0035-async-jobs-and-webhooks.md)): `Prefer: respond-async`,
@@ -4920,6 +5057,7 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | Code | Status | Meaning |
 |------|--------|---------|
 | `invalid_body` | 400 | The request body isn't valid JSON, isn't an object, or has a field with a wrong value |
+| `invalid_steps` | 400 | A [query's steps](#query-steps) can't be saved: the message names the step and why |
 | `unknown_field` | 400 | The body has a field this route doesn't take |
 | `invalid_name` | 400 | A query, key, role, collection or connection name with characters it can't have |
 | `invalid_paging` | 400 | `page`/`page_size` not a positive whole number, or `page_size` over `QUERYAPIGATE_MAX_PAGE_SIZE` - or `cursor` and `page` together |
@@ -4940,6 +5078,9 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `config_managed` | 409 | With `QUERYAPIGATE_CONFIG_LOCKED`, a change to something a configuration file manages - change it in the file |
 | `sql_required` | 400 | No SQL given |
 | `connection_required` | 400 | No connection named, and the saved query has none |
+| `connection_fixed` | 400 | A [query with steps](#query-steps) runs on its own connection only - not on another named in the call |
+| `steps_unsupported` | 400 | A [query with steps](#query-steps) is on a connection whose database can't run them (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, H2 and JDBC can) |
+| `not_exportable` | 400 | A [query with steps](#query-steps) can't be the query of an export |
 | `collection_required` | 400 | No collection named |
 | `table_required` | 400 | `/table_ddl` without `table` |
 | `multiple_statements` | 400 | More than one SQL statement |
@@ -5025,7 +5166,8 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `idempotency_in_progress` | 409 | A write with this `Idempotency-Key` is still running; retry when it finishes (`Retry-After: 1`) |
 | `idempotency_response_not_kept` | 409 | This `Idempotency-Key`'s write already ran, and its answer was too large to keep |
 | `query_sunset` | 410 | The saved query's `sunset` has come: it no longer answers. The message names its successor, if it has one |
-| `too_many_rows_affected` | 409 | An agent's write would have changed more rows than its query's `max_affected_rows` - rolled back, nothing changed |
+| `too_many_rows_affected` | 409 | An agent's write, or a [step](#query-steps), would have changed more rows than its `max_affected_rows` - rolled back, nothing changed |
+| `step_rows` | 409 | A [step](#query-steps) gave back another number of rows than its `returns` says - rolled back, nothing changed |
 | `last_owner` | 409 | The change would leave no active owner while `QUERYAPIGATE_API_KEY` isn't set |
 | `examples_conflict` | 409 | Loading the examples would overwrite things that aren't examples |
 | `precondition_failed` | 412 | `If-Match` names a version of the resource that is no longer current |
@@ -5290,6 +5432,11 @@ listed as a tool with `readOnlyHint: false` and `destructiveHint: true`. `execut
 - **`max_affected_rows`** (default 1) - the write runs in a transaction, rolled back when it changed more rows
   (`too_many_rows_affected`, nothing changed). On MySQL, keep these queries on InnoDB tables: a MyISAM table can't be
   rolled back.
+- **A query with steps** ([experimental, ADR 0040](API.md#query-steps)) can be a write tool too: every step runs in
+  one transaction, each step that writes is an `INSERT`, `UPDATE` or `DELETE` and nothing else (an `INSERT` alone for
+  `"insert"`), and each is held to its own `max_affected_rows` - 1 row when it has none, or its list's `max_items` for
+  a `for_each` step. The approver sees every step, and `rows_affected` adds up what they changed. A steps query whose
+  steps all read is an ordinary tool.
 - What it returns (`RETURNING`) is masked like any read. Every request is kept 30 days (`GET /api/v1/write-requests`, with `counts`: how many are in each status);
   the run is in history with `request` and `approved_by`; approvals and rejections are in the audit log.
 - `QUERYAPIGATE_CONSOLE_URL` (`https://data.example.com`) makes `approve_at` a full link; without it, it's the Console
@@ -5997,7 +6144,7 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-template-search.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-template-search.png" alt="Using the Search with optional filters template: numbered sections for the connection and table (examples, rental) with film joined to it by its foreign key, the columns a caller may filter on - grouped by table, film's category among them - the columns it answers and its order; beside them, the SQL they make, a JOIN and each filter written (:category IS NULL OR film.category = :category), its optional typed parameters, the cursor it pages by, and Open in New API">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-template-search.png" alt="Using the Search with optional filters template: numbered tabs - where it reads (examples, rental, with film joined to it by its foreign key), what a caller may filter on, what it answers and its order - the filters tab open, its columns grouped by table, film's category among them; beside them, the SQL they make, a JOIN and each filter written (:category IS NULL OR film.category = :category), its optional typed parameters, the cursor it pages by, and Open in New API">
 </a>
 <br><sub>A template, used: pick the table, join its related ones, make a few choices, see the SQL and parameters - and New API opens filled in</sub>
 </td>
@@ -12925,9 +13072,10 @@ here is saved yet.
 
 Click **Save as API**, in the toolbar beside **Run**. It opens the **New API** screen with what you tried
 already in it: the SQL, `examples` as its connection, and `query_parameters` holding `{"rating": {"type": "str"}}` -
-each parameter typed as you ran it. **← API Designer** at the top takes you back with your query as you left it.
+each parameter typed as you ran it. Its sections are tabs - the API, what it runs, parameters, collection and tags,
+results - with **Next** at the foot of each. **← API Designer** at the top takes you back with your query as you left it.
 
-[![The New API screen opened from API Designer: Filename films_by_rating, Author and the description filled in, Default connection examples, this guide's SQL under What it runs, and the Summary on the right - GET /q/films_by_rating, examples (sqlite), :rating - with Cancel, Save as draft and Save](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)
+[![The New API screen opened from API Designer, its API tab: Filename films_by_rating, Author and the description filled in, Default connection examples; tabs for What it runs, Parameters (1), Collection and tags and Results beside it, and the Summary on the right - GET /q/films_by_rating, examples (sqlite), :rating - with Cancel, Save as draft and Save](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)
 
 *New API, filled in from API Designer.*
 
@@ -14746,11 +14894,11 @@ curl -X POST http://127.0.0.1:5000/api/v1/roles -H 'X-API-Key: demo-key' -H 'Con
 
 (`orders_by_status` is the query from [Give an external partner access to one query](14-give-a-partner-one-query-only.md).)
 
-In the Console: **Access → Roles → New role** opens a screen of its own (`/roles/new`). The grants are in sections -
+In the Console: **Access → Roles → New role** opens a screen of its own (`/roles/new`). The grants are in tabs -
 what it can reach, writes and tables, masking, limits, network - with a summary beside them of what keys made from
 it will be able to do, and **Create role** under it. Editing a role later opens in a side panel.
 
-[![The New role screen: its Role section with the name partner, then what it can reach; the summary beside the form lists its connections, saved queries, a rate limit of 100/minute and the addresses it may call from, a caution that it reaches every connection, and Create role under it](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)
+[![The New role screen on its Limits tab: a rate limit of 100/minute, with the Role, What it can reach, Writes and tables, Masking and Network tabs beside it; the summary beside the form, for the role named partner, lists its connections, saved queries, a rate limit of 100/minute and the addresses it may call from, a caution that it reaches every connection, and Create role under it](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)
 
 *Access → Roles → New role.*
 
@@ -15178,7 +15326,7 @@ In the Console, the **New API key** screen (API keys → New API key) has an **E
 a key's Edit has it too. A key created from a [role](15-create-a-role.md) can have its own expiry as well:
 `{"name": "acme", "role": "partner", "expires_at": "2026-12-31"}`.
 
-[![The New API key screen: its Key section with the name acme-reporting and the Expires date filled in beside it, with the hint: valid through the end of this date, blank for never; the summary beside the form says when it expires](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)
+[![The New API key screen: its Key tab with the name acme-reporting and the Expires date filled in beside it, with the hint: valid through the end of this date, blank for never; the summary beside the form says when it expires](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)
 
 *The Expires field beside the key's name, and the summary saying when it expires.*
 
@@ -18268,8 +18416,25 @@ curl http://127.0.0.1:5000/api/v1/me -H 'X-API-Key: qagadm_9-2f...'
 | `developer` | people who write the APIs | saved queries and collections, SQL on every connection - no keys, no connection changes |
 | `auditor` | security, compliance | read everything that describes the server (audit log, history, keys, connections) - no SQL at all |
 
-In the Console: **Access → Administrators → New administrator**. Their first token, valid for 90 days, is shown
-once - hand it over the way you'd hand over a password. Or with the API:
+In the Console: **Access → Administrators → New administrator** opens a screen of its own, in tabs: their account,
+a server-wide role (or none - *workspaces only*), a role in each [workspace](60-give-each-team-its-own-workspace.md),
+what those roles let them do area by area, the databases they can run SQL on, and their first token - 90 days by
+default, its label and expiry yours to set. The token is shown once - hand it over the way you'd hand over a password.
+Or with the API:
+
+[![The New administrator screen on its What they can do tab: grace, with no server-wide role, an auditor in catalogue and a developer in payments - a table of areas (Run SQL, saved queries, connections, API keys and roles, exports, webhooks, cache, approvals, audit log, configuration file, settings, administrators, workspaces, re-encrypt secrets) and what each role allows there; the summary beside it says she runs SQL in payments only](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-new-administrator.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-new-administrator.png)
+
+*New administrator: what their roles let them do, workspace by workspace.*
+
+**Data access** lists the connections each of their workspaces holds that they can run SQL on. An administrator's data
+role reaches every connection of a workspace it's held in - there is no per-connection or per-table limit for an
+administrator. To keep someone to some databases, put those connections in a workspace of their own and give them a
+role there alone (or narrow what each connection's database user can read). API keys and roles - for apps and
+partners - can be limited to connections ([guide 13](13-set-up-a-scoped-api-key.md)) and tables ([guide 16](16-restrict-a-key-to-tables.md)).
+
+[![The New administrator screen on its Data access tab: in payments, orders-db and any connection added later, every table its database user can read; a note on keeping someone to some databases](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-new-administrator-data.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-new-administrator-data.png)
+
+*New administrator → Data access.*
 
 [![The Administrators screen: alice (Owner), bob (Developer) and carol (Auditor), and three example members with only a workspace role in example-stores - each with a ring of their initial, their email, their role, their workspaces, Active, when they were created and last seen, a token count, and Tokens and more actions, with a New administrator button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-administrators.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-administrators.png)
 
@@ -18627,7 +18792,7 @@ A rule names a **source column** - `table.column`, or `schema.table.column`, wit
 The strictest rule that applies wins (`drop` > `null` > `mask` > `hash`). In the Console: **API keys → New API key →
 Masking**; keys and roles with rules carry a **masked** tag, in their tables and on the Access map.
 
-[![The Masking section of the New API key screen: a rule masking customer.email, with an Add a masking rule button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)
+[![The Masking tab of the New API key screen: a rule masking customer.email, with an Add a masking rule button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)
 
 *A masking rule on a new key: `customer.email`, masked.*
 
@@ -19849,11 +20014,11 @@ curl -X POST http://127.0.0.1:5091/api/v1/api-keys -H "X-API-Key: $TOKEN" -H 'Co
 ```
 
 `effective_limits` is what each comes to against the server's own limits - a key's limit only ever narrows them. In
-the Console: **Queries at once**, **Time limit**, **Rows per call** and **Quota**, in the **Limits** section of **API
+the Console: **Queries at once**, **Time limit**, **Rows per call** and **Quota**, on the **Limits** tab of **API
 keys → New API key**, or in a key's Edit. A role takes the same fields; for signed-in users each gets the role's
 quota as their own.
 
-[![The Limits section of the New API key screen: Queries at once 2, Time limit 30 seconds, Rows per call 5000, Quota calls 10000 per month, with Quota rows left blank](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)
+[![The Limits tab of the New API key screen: Queries at once 2, Time limit 30 seconds, Rows per call 5000, Quota calls 10000 per month, with Quota rows left blank](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)
 
 *A key's limits: two queries at once, 30 seconds each, 5,000 rows a call, 10,000 calls a month.*
 
@@ -21362,7 +21527,13 @@ curl -X POST http://127.0.0.1:5000/api/v1/workspaces -H 'X-API-Key: demo-key' -H
 # {"name":"payments","description":"The payments team","created_at":"2026-10-16 20:16:58","created_by":"admin","members":0}
 ```
 
-Or in the Console: **Access → Workspaces → New workspace**.
+Or in the Console: **Access → Workspaces → New workspace** opens a screen of its own, in tabs: its name and
+description, its **Members** - each administrator limited to workspaces, given a role there - **What members can do**,
+each role's areas inside it, and **Then**: back to Workspaces, open it, or open it and connect its first database.
+
+[![The New workspace screen on its Members tab: risk, Fraud and risk analytics; farah as its owner and dmitri as a developer, the other workspace-only administrators not members, and alice, bob and carol named as reaching it already through their server-wide roles; the summary beside it, with Create workspace](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-60-new-workspace.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-60-new-workspace.png)
+
+*Access → Workspaces → New workspace.*
 
 [![The Workspaces screen: the payments and catalogue workspaces, payments open with its members - bea as owner, dmitri as developer](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/workspaces.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/workspaces.png)
 
@@ -23398,6 +23569,218 @@ rm -rf ~/report-demo
 *Verified on 2026-12-05 with PostgreSQL 16 and Python 3.12 for the receiver: the `202` at once, the bad month refused
 before any job, the `webhook.test` delivered, and the `job.finished` POST a second after the 8-second report ended,
 its signature checked and its CSV fetched with the app's key.*
+
+
+# Guide 71: Save a record and its children in one call
+Source: https://queryapigate.com/Guide.dc.html?g=71-save-a-record-and-its-children-in-one-call
+
+# How to save a record and its children in one call
+
+**Time:** 15 minutes, with Docker. **You'll end up with:** one API, `POST /q/register_person`, that saves a person
+and their phone numbers and addresses together - all of it or none of it - written as plain `INSERT`s, on PostgreSQL
+or MySQL.
+
+> **Experimental** - query steps are new and may change in any minor release
+> ([ADR 0040](../documentation/adr/0040-multi-query-transactions.md),
+> [what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
+
+How it works: a saved query holds **steps** instead of one statement. They run in order, in one transaction, on the
+query's connection: the person first, then one contact per item of the list the form sends, each given the person's
+new id. If the database refuses any of it, nothing is saved. Callers see one API with one name, checked like any
+other: the key's grants, parameter rules on every field of every contact, rate limits and `Idempotency-Key`. The full
+reference is [Query steps](../documentation/API.md#query-steps).
+
+## Step 1: A database for people and their contacts
+
+A test PostgreSQL. A contact points at its person, and the same contact can't be saved twice:
+
+```bash
+docker run -d --name crm-db -p 5435:5432 -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=crm postgres:16
+sleep 5
+docker exec -i crm-db psql -U postgres -d crm <<'SQL'
+CREATE TABLE person (id serial PRIMARY KEY, full_name text NOT NULL, email text NOT NULL UNIQUE);
+CREATE TABLE person_contact (
+    person_id int NOT NULL REFERENCES person (id),
+    kind text NOT NULL CHECK (kind IN ('phone', 'address')),
+    value text NOT NULL,
+    UNIQUE (person_id, kind, value));
+SQL
+```
+
+## Step 2: QueryAPIGate, with writes allowed
+
+```bash
+mkdir -p ~/crm-demo
+export QUERYAPIGATE_HOME=~/crm-demo QUERYAPIGATE_API_KEY=admin-secret QUERYAPIGATE_ALLOW_WRITES=1
+queryapigate serve
+```
+
+## Step 3: The API, and a key for the app
+
+In another terminal, the connection, then the query: three steps, and the parameters with a rule for every field of a
+contact:
+
+```bash
+curl -s -X POST localhost:5000/api/v1/connections -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
+    -d '{"name": "crm", "db": "postgres", "host": "127.0.0.1", "port": 5435, "user": "postgres",
+         "password": "pw", "database": "crm"}'
+curl -s -X POST localhost:5000/api/v1/queries -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' -d '{
+    "name": "register_person", "description": "Register a person and their contacts",
+    "connection_name": "crm", "publish": true,
+    "steps": [
+        {"name": "person", "returns": "one",
+         "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email) RETURNING id"},
+        {"name": "contacts", "for_each": "contacts", "as": "contact", "returns": "none",
+         "sql": "INSERT INTO person_contact (person_id, kind, value) VALUES (:person.id, :contact.kind, :contact.value)"},
+        {"name": "saved", "returns": "one",
+         "sql": "SELECT p.id, p.full_name, count(c.kind) AS contacts FROM person p LEFT JOIN person_contact c ON c.person_id = p.id WHERE p.id = :person.id GROUP BY p.id"}
+    ],
+    "parameters": {
+        "full_name": {"type": "str", "min_length": 1, "max_length": 100},
+        "email": {"type": "str", "pattern": "[^@ ]+@[^@ ]+"},
+        "contacts": {"type": "list", "min_items": 0, "max_items": 20,
+                     "items": {"kind": {"type": "str", "enum": ["phone", "address"]},
+                               "value": {"type": "str", "min_length": 1, "max_length": 200}}}
+    }}'
+curl -s -X POST localhost:5000/api/v1/api-keys -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
+    -d '{"name": "signup-form", "connections": [], "queries": [{"name": "register_person", "allow_writes": true}]}'
+```
+
+Keep the `secret` from the last response: it's the form's key. It may call this one query, and write through it,
+and nothing else.
+
+What the steps say:
+
+- **`person`** inserts the person, and `RETURNING id` gives its new id. `returns: "one"` means it must give exactly one
+  row - and lets later steps use it as `:person.id`.
+- **`contacts`** runs once for each item of the `contacts` list, which it calls `contact`: `:contact.kind` and
+  `:contact.value` are that item's fields. `returns: "none"`: it gives no rows. Its items go to PostgreSQL as one
+  multi-row `INSERT`.
+- **`saved`** reads back what was saved. The call answers with the last step's rows (`"result"` can name another).
+
+Saving checks the wiring: a step using `:person.name`, which `person` doesn't return, or `:contact.colour`, which a
+contact doesn't have, is refused with `invalid_steps`, naming the step.
+
+## Step 4: Call it
+
+What the form sends:
+
+```bash
+curl -s -X POST localhost:5000/q/register_person -H 'X-API-Key: <the form key>' -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: signup-7f3a' \
+    -d '{"params": {"full_name": "Asha Rao", "email": "asha@example.com",
+                    "contacts": [{"kind": "phone", "value": "+91 98450 00000"},
+                                 {"kind": "address", "value": "12 MG Road, Bengaluru"}]}}'
+```
+
+```json
+[{"id":1,"full_name":"Asha Rao","contacts":2}]
+```
+
+Sent again with the same `Idempotency-Key` - a form submitted twice, a retry after a timeout - it answers the same,
+with `Idempotent-Replayed: true`, and saves nothing more.
+
+## Step 5: See all or nothing
+
+A contact that breaks a rule is refused before anything runs, and the error says which:
+
+```bash
+curl -s -X POST localhost:5000/q/register_person -H 'X-API-Key: <the form key>' -H 'Content-Type: application/json' \
+    -d '{"params": {"full_name": "Ravi K", "email": "ravi@example.com",
+                    "contacts": [{"kind": "phone", "value": "080 1234"}, {"kind": "fax", "value": "080 5678"}]}}'
+```
+
+```json
+{"error":"Invalid parameters: contacts[1].kind must be one of: phone, address","code":"param_invalid", ...}
+```
+
+One the database refuses - here, the same phone number twice - rolls back the person already inserted in the same
+call:
+
+```bash
+curl -s -X POST localhost:5000/q/register_person -H 'X-API-Key: <the form key>' -H 'Content-Type: application/json' \
+    -d '{"params": {"full_name": "Ravi K", "email": "ravi@example.com",
+                    "contacts": [{"kind": "phone", "value": "080 1234"}, {"kind": "phone", "value": "080 1234"}]}}'
+docker exec crm-db psql -U postgres -d crm -c "SELECT count(*) FROM person WHERE email = 'ravi@example.com'"
+```
+
+The call answers `500`, `{"error":"Step 'contacts' failed - nothing was changed","code":"query_failed",
+"step":"contacts", ...}`, and the count is `0`: no Ravi without
+his contacts. Before steps, this took two calls - and a failed second call left the person behind.
+
+## Step 6: What history shows
+
+```bash
+curl -s 'localhost:5000/api/v1/queries/register_person/history?limit=3' -H 'X-API-Key: admin-secret'
+```
+
+Each call is one run. A successful one lists its steps - `{"name": "contacts", "rows": 2, "ms": 0.4}` - and a failed
+one names the step that failed. The Console shows the steps on the query's SQL tab, and its Run tab calls the query
+with the contacts typed as JSON.
+
+## On MySQL
+
+MySQL has no `RETURNING`, so the id comes from a step of its own, on the same connection and in the same transaction.
+The first step becomes two:
+
+```json
+{"name": "insert_person", "returns": "none",
+ "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email)"},
+{"name": "person", "returns": "one", "sql": "SELECT LAST_INSERT_ID() AS id"}
+```
+
+The rest is the same. Two things to know about MySQL's tables:
+
+- **Write the foreign key at table level**, `FOREIGN KEY (person_id) REFERENCES person (id)`. MySQL accepts
+  `person_id int REFERENCES person (id)` inside a column's definition and ignores it.
+- MariaDB 10.5 and later has `RETURNING`: the PostgreSQL steps work there unchanged. So does SQLite from 3.35, where a
+  steps transaction also turns on foreign-key checks, which SQLite otherwise leaves off.
+
+## On H2 and other JDBC databases
+
+H2 and DB2 give the new id back from a select over the insert, so the first step stays one:
+
+```json
+{"name": "person", "returns": "one",
+ "sql": "SELECT id FROM FINAL TABLE (INSERT INTO person (full_name, email) VALUES (:full_name, :email))"}
+```
+
+On SQL Server, `INSERT INTO person (full_name, email) OUTPUT INSERTED.id VALUES (:full_name, :email)`. On Oracle, a
+step `SELECT person_seq.NEXTVAL AS id FROM dual` comes first, and the insert uses `:person.id`. Two things differ from
+PostgreSQL:
+
+- H2 reserves `VALUE`: name the contact's column something else, and its field to match (`detail`, say).
+- A generic `jdbc` connection sends the contacts one by one rather than as one `INSERT` - and an error names the
+  contact that failed.
+
+## Going to production
+
+- **Grant the write to the query, not the key.** A `queries` grant with `"allow_writes": true` lets the form write
+  through `register_person` only; its key can't run other writes. Each step is still checked against the key's
+  `allowed_tables` and `allowed_write_ops`.
+- **Cap the lists.** `max_items` on the list, and `max_length` on each text field: the transaction holds its locks for
+  as long as its statements take, and a list of 1,000 contacts is 1,000 rows.
+- **Send an `Idempotency-Key`** from the form, one per submission: a double-click or a retry saves once.
+- **Watch the failures** in run history (`status=error`, the step named) and in `queryapigate_queries_total` on
+  `/metrics`, by status.
+- **Let an AI agent register people too**, over MCP: add `"agent_writes": "insert"` to the query (or `"approval"`, for
+  a person to approve each call, every step shown). Each step that writes is then held to a row ceiling - 1 row for
+  `person`, and the list's `max_items` for `contacts`. See
+  [write tools](../documentation/MCP.md#write-tools-agents-that-write-approved-by-a-person).
+- **Edit the steps in the Console**: New version, then What it runs - Steps. Each step lists the values it uses,
+  linked to the step or list they come from.
+
+## Clean up
+
+```bash
+docker rm -fv crm-db
+rm -rf ~/crm-demo
+```
+
+*Verified on 2026-12-14 with PostgreSQL 16: the person and both contacts saved in one call, the same call with its
+`Idempotency-Key` replayed without a second write, the `fax` item refused with a `400` before anything ran, the
+repeated phone refused at step `contacts` with no person left behind, and history listing each step. The MySQL steps
+were run in the test suite on MySQL 8 and MariaDB 11.4.*
 
 
 # The data plane is stable. Here is what that promises.
