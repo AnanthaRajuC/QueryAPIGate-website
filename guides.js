@@ -637,6 +637,15 @@ export const guides = [
   "time": "15 min",
   "timeMin": 15,
   "outcome": "One API, POST /q/register_person, that saves a person and their phone numbers and addresses together - all of it or none of it - written as plain INSERTs, on PostgreSQL or MySQL."
+ },
+ {
+  "num": "72",
+  "slug": "72-build-reports-in-superset",
+  "title": "Build reports in Superset",
+  "cat": "Events & exports",
+  "time": "30 min",
+  "timeMin": 30,
+  "outcome": "Charts, a filtered dashboard and a scheduled email in Apache Superset, all read from QueryAPIGate's APIs. Superset holds one read-only key and no database password."
  }
 ];
 
