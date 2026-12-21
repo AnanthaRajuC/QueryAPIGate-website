@@ -474,7 +474,7 @@ other dependency - read the [Changelog](../CHANGELOG.md) first, especially aroun
 (this project's pre-1.0 [equivalent of a major one](../CHANGELOG.md#versioning-and-compatibility)).
 
 The image already does the things a production container should: runs as a non-root user (`uid 1000`),
-ships a `HEALTHCHECK` against `/health` (liveness; a load balancer should check readiness on `/ready` - see
+ships a `HEALTHCHECK` against `/health` (liveness - late, though not down, while slow queries hold every request thread: allow for that where an unhealthy container is replaced, as Swarm and ECS do; a load balancer should check readiness on `/ready` - see
 [Health and readiness](API.md#health-and-readiness)), and starts gunicorn with `--worker-class gthread` and one worker
 (see [Scaling out](#scaling-out) below) - none of that needs reconfiguring.
 
@@ -753,9 +753,12 @@ The image already includes the PostgreSQL driver. See
 it doesn't.
 
 **How many PostgreSQL connections.** Each process holds one connection to the store per request thread, plus one for
-its history writer: about `threads + 1` per instance (9 with the image's 8 threads), plus one per `queryapigate events`
-and `queryapigate mcp` process. Three instances and an events server need about 30 - well inside PostgreSQL's default
-`max_connections = 100`, which the databases QueryAPIGate *queries* don't share. For many more instances, put PgBouncer
+its history writer: about `threads + 1` per instance (9 with the image's 8 threads), and one per job worker. A
+`queryapigate mcp` process calls tools on as many threads, and 4 more for listing them: about `threads + 5`. A
+`queryapigate events` process needs a few. The data plane opens two for each of its own threads, which default to the
+machine's cores: set `QUERYAPIGATE_DATAPLANE_THREADS` on a large machine. Three instances, an MCP server and an events
+server need about 45 - inside PostgreSQL's default `max_connections = 100`, which the databases QueryAPIGate *queries*
+don't share - and a rolling upgrade runs one more instance meanwhile. For many more instances, put PgBouncer
 in front in **session** pooling mode: the store's transactions take advisory locks, which transaction pooling would
 break.
 
@@ -877,8 +880,8 @@ on the PostgreSQL store with Redis. They roll one at a time, and a new pod must 
 | Secrets | `existingSecret`, a Secret you manage, becomes the pods' environment: `QUERYAPIGATE_API_KEY`, `_SECRET_KEY`, `_DATABASE_URL`, `_REDIS_URL`, `_AUDIT_KEY`, ... Or `secret.create: true` with `secret.values`, which then sit in your values file. |
 | Other settings | `config`: any `QUERYAPIGATE_*` or `OTEL_*` variable from [Installation and setup](INSTALLATION_AND_SETUP.md). |
 | Refusals | `helm install` fails, before anything changes, on more than one pod on SQLite, more than one without Redis, PostgreSQL without a database URL, a secret setting in `config`, or a value not in `values.schema.json`. |
-| Routing | `ingress.*` sends `/events` to the events server (`events.enabled`) and the rest to the API pods, and sets `QUERYAPIGATE_TRUST_PROXY=1`. `mcp.enabled` runs the MCP server; `mcp.ingress.host` gives it its own host. The default annotations are ingress-nginx's no-buffering for `/events`; replace them for another controller. |
-| Probes | Readiness on `/ready` - the metadata store answers, so a pod whose store is unreachable leaves the Service until it's back - and liveness on `/health` (the process answers). The MCP and events pods the same. See [Health and readiness](API.md#health-and-readiness). |
+| Routing | `ingress.*` sends `/events` and `/live` to the events server (`events.enabled`) - and those of each workspace named in `events.workspaces` - and the rest to the API pods, and sets `QUERYAPIGATE_TRUST_PROXY=1`. `mcp.enabled` runs the MCP server; `mcp.ingress.host` gives it its own host. The default annotations are ingress-nginx's no-buffering for `/events`; replace them for another controller. |
+| Probes | Readiness on `/ready` - the metadata store answers, so a pod whose store is unreachable leaves the Service until it's back - and liveness on an open connection to the port: `/health` waits for a free request thread, so a pod busy with slow queries would be killed for it. The MCP and events pods check `/health`, which theirs answer at once. See [Health and readiness](API.md#health-and-readiness). |
 | Pod security | Non-root (UID 1000), a read-only root filesystem, every capability dropped, the RuntimeDefault seccomp profile, no service account token. The server writes only to `/data` and `/tmp`. |
 | Observability | `serviceMonitor.enabled` for the Prometheus Operator ([section 6](#6-observability)), sending the token `/metrics` needs: `metricsAuth` makes one in a Secret of the chart's own, kept across upgrades - or name yours, `metricsAuth.existingSecret`, where the chart is rendered without the cluster (`helm template`, Argo CD). Tracing through `config` (`OTEL_EXPORTER_OTLP_ENDPOINT`). |
 | Network | `networkPolicy.enabled`: in only from `networkPolicy.ingressFrom`, out only to `networkPolicy.egress` and DNS. List your databases, Redis and the SIEM there. |
@@ -991,6 +994,10 @@ Two limits:
 - **Upgrade one minor version at a time** (0.15 -> 0.16, not 0.15 -> 0.17) when rolling: the guarantee is about the
   release just before. A release that can't keep it says so under **Breaking** in its changelog entry, and then all
   instances must be stopped before the first one starts on it.
+
+While an instance still runs 0.60 or older, publish from an upgraded one: from schema 26 the store records which
+versions have been live, and the older release doesn't. Two versions published in a row from it would leave the first
+one a draft, so `?version=` answers 404 for it until it's published again.
 
 
 # Database connections
@@ -1141,8 +1148,9 @@ distinct connection setting, default 8, `0` disables pooling) and `QUERYAPIGATE_
 - **Changes take effect.** Creating, changing or deleting a connection closes all idle pooled connections immediately. If you edit
   `queryapigate.db` directly (e.g. via `sqlite3`), old connections are dropped as they reach the idle timeout.
 - **Sizing.** The pool bounds *idle* connections, not concurrent ones. Each server process has its own pool, so the
-  most idle connections your database sees is roughly `QUERYAPIGATE_POOL_SIZE` x distinct connections x worker processes;
-  keep that below the database's `max_connections`.
+  most idle connections your database sees is roughly `QUERYAPIGATE_POOL_SIZE` x distinct settings x processes - read-only
+  and read-write calls count as two settings of one connection. Keep that, and the calls running beside it, below the
+  database's `max_connections`: [the sum, worked out](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/37-tune-the-connection-pool.md#sizing-it).
 - **Streaming exports hold their connection for the whole download, not just the query.** `?stream=true` (see
   [Streaming exports](API.md#streaming-exports)) checks a connection out of the pool exactly like any other
   request, but does not release it back until the client has received the *entire* result - which, for a slow
@@ -1770,6 +1778,8 @@ can be one saved query. On PostgreSQL, a writable CTE inserts the parent and han
 - MySQL, MariaDB and SQLite don't allow an `INSERT` inside a `WITH`. On a database with stored procedures, a saved
   `CALL register_person(:full_name, ...)` does the same in one call.
 - Send an [`Idempotency-Key`](#retrying-a-write-idempotency-key) with it, so a form submitted twice registers once.
+- On every database with transactions, and as plain `INSERT`s anyone can read: [query steps](#query-steps)
+  (experimental), several statements in one transaction.
 
 ### Retrying a write: `Idempotency-Key`
 
@@ -1805,23 +1815,28 @@ An AI agent's insert over MCP has its own `idempotency_key` argument ([MCP.md](M
 ### Drafts and publishing
 
 Every saved query has at most one **published** version: the one `/q/<name>` runs, and the one the catalog,
-`/openapi.json`, MCP tools, Postman and bundle exports describe. A version newer than the published one is a
-**draft**, and so is every version of a query with nothing published. A query with nothing published isn't served
-at all: `/q/<name>` answers 404.
+`/openapi.json`, MCP tools, Postman and bundle exports describe. A version that was never published is a
+**draft**, also once a newer one is published over it. So is a version newer than the published one (after a
+rollback), and every version of a query with nothing published. A query with nothing published isn't served at all:
+`/q/<name>` answers 404.
 
 - **Drafts are invisible to callers.** Only the admin key can run one, and only by asking for it by number
   (`?version=3`), to test it before publishing. For any other key, a draft's number answers the same 404 as a
   version that never existed.
-- **Older versions stay runnable** with `?version=`, as before: each was live once.
+- **Older versions that were live stay runnable** with `?version=`.
 - **A new version is a draft unless saved with `"publish": true`.** The Management API also publishes,
   unpublishes and rolls back to any earlier version. `queryapigate collection import` and `examples load` publish
   what they save.
-- **Deleting the published version** falls back to the newest version older than it, never to a draft. With none
-  older, the query is left unpublished.
+- **Deleting the published version** falls back to the newest older version that was live, never to a draft. With
+  none, the query is left unpublished.
 - `GET /api/v1/queries` shows each query's `published_version` (`null` when nothing is published).
 
 Stores created before this (schema 3 and older) are upgraded on first start with every query published at its
 newest version, so nothing a caller sees changes.
+
+Until 0.60 the store didn't record which versions had been live, and a draft that a newer version was published over
+could be run with `?version=`. Upgrading can't tell such a draft from a version that was live, so every version older
+than the published one counts as having been live then. Delete the ones no caller should reach.
 
 `POST /execute_sql_from_file` and `POST /execute_sql_with_parameters_from_file`, which ran a saved query named in
 the body, were deprecated in 0.14 and removed in 0.15 - use `/q/{name}`.
@@ -1951,8 +1966,15 @@ In the Console's Run tab a list is typed comma-separated and sent as the name re
 ### Text placeholders (legacy)
 
 Saved SQL may also contain `{name}` placeholders, which are substituted **as text** before the query runs. Because the
-value becomes part of the SQL it must be a number, a boolean, or a string made only of letters, digits, whitespace and
-`. , : @ % + / -`; anything else is rejected. Prefer bound `:name` parameters.
+value becomes part of the SQL, what it may be depends on where the placeholder stands:
+
+- **inside quotes** (`'{city}%'`): a number, a boolean, or a string made only of letters, digits, whitespace and
+  `. , : @ % + / -`;
+- **outside them** (`ORDER BY {column}`): a number, a boolean, a name (`price`, `shop.orders`), or a comma-separated list
+  of those, each with `ASC`, `DESC` and `NULLS FIRST`/`LAST` if you like. Any other text - an expression, a condition -
+  only if the parameter's `enum` lists it or it is the parameter's `default`: then it is yours, not the caller's.
+
+Anything else is rejected. Prefer bound `:name` parameters.
 
 ## List, change and delete saved queries
 
@@ -2008,7 +2030,7 @@ tag.
 | `DELETE /api/v1/queries/{name}/versions/{n}` | Delete one version; see [Drafts and publishing](#drafts-and-publishing) for what happens to the published one. |
 | `POST /api/v1/queries/{name}/publish` | `{"version": n}`: publish a draft, or an older version to roll back. |
 | `POST /api/v1/queries/{name}/unpublish` | Stop serving it; every version is kept. |
-| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection; each join's `left` is the table its condition joins to. And what it does with them: `columns` (the columns read from each table), `parameters` (where each bound parameter is used: its clause and the condition, as written), `outputs` (each result column traced to the `table.column`s it comes from, or the `expression` computing it), `ctes` (each with what it reads), `reads` (what the statement reads outside its CTEs) and `clauses` (WITH, SUBQUERY, JOIN, WHERE, GROUP BY, HAVING, WINDOW, UNION, DISTINCT, ORDER BY, LIMIT). Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables; a part that can't be told is empty. |
+| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection; each join's `left` is the table its condition joins to. And what it does with them: `columns` (the columns read from each table), `parameters` (where each bound parameter is used: its clause and the condition, as written), `outputs` (each result column traced to the `table.column`s it comes from, or the `expression` computing it), `ctes` (each with what it reads), `reads` (what the statement reads outside its CTEs), `clauses` (WITH, SUBQUERY, JOIN, WHERE, GROUP BY, HAVING, WINDOW, UNION, DISTINCT, ORDER BY, LIMIT) and `changes`: what a write does, one entry per INSERT, UPDATE, DELETE or MERGE (a writable CTE's first) - its `operation` and `table`, each column it sets with the `value`, `parameters` and source columns that go in, each condition of its `where`, its `conflict` clause, and what it `gives` back. In a write, a parameter's clause is VALUES, SET or ON CONFLICT where it isn't a filter. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables; a part that can't be told is empty. `changes` is read for H2 and JDBC connections too. |
 | `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. A run of a version with `record_parameters` on carries `parameters`, the values it was bound with (text cut at 200 characters); no run keeps them otherwise ([Data protection](DATA_PROTECTION.md)). |
 | `GET /api/v1/queries/{name}/stats` | Its figures from every run counted, by the hour: `runs`, `errors`, `avg_duration_ms`, `max_duration_ms`, `avg_rows` (per successful run), `last_run_at`, `days` (runs and errors per day, in the server's time zone), `last_24_hours`, and `since`, the first hour counted. `version` for one version; every version without it. History keeps each version's newest runs (`QUERYAPIGATE_HISTORY_LIMIT`, 50) or a sample of them (`QUERYAPIGATE_HISTORY_SAMPLE_RATE`), so totals are read here, not from it: every run is counted, sampled out or not, served by Python or a data plane. Kept 400 days; counting starts at the upgrade to 0.55, from the runs history held then. |
 | `GET /api/v1/queries/{name}/metrics` | Its figures over `window` - `24h` (the default), `7d`, `30d` or `90d` - what the Console's Metrics tab draws: a `summary` (`runs`, `errors`, `availability` in percent, `avg_ms`, `max_ms`, `p50`, `p75`, `p90`, `p95`, `p99`, `avg_rows`, `rows`), a `series` with every hour (24h, 7d) or day (30d, 90d) of the window - `at`, its start on the server's clock, and the same figures - `versions` (runs a point of each version, with every version), the top 20 `callers` and `other_callers`, and `sources`: runs by the door they came through (`rest`, `mcp`, `export`, `dataplane`). Percentiles are read from latency buckets - within a quarter of the true value, never above `max_ms`. `detail_since` is the first hour with latency and callers: hours counted before the upgrade to schema 24 have totals only. `version` for one version; every version without it. |
@@ -3227,6 +3249,9 @@ Table names are matched case-insensitively and **qualified** (from 0.43; Trino's
 | `postgres` | `public.customer`, or the connection's `options.schema` instead of `public` |
 | `sqlite`, `duckdb` | `main.customer` |
 
+Because case doesn't count, two tables that differ in nothing else - quoted names on PostgreSQL, MySQL on Linux - share a
+grant: don't keep something secret in one while granting the other.
+
 So `["customer"]` doesn't reach `billing.customer`: grant that as `billing.customer`. A query naming a catalog too
 (`shop.public.orders`) needs a grant written the same way. On PostgreSQL, a table-restricted call runs with
 `search_path` set to that default schema, so its unqualified names resolve where they were checked, whatever the
@@ -3244,6 +3269,15 @@ same `404` as a table that doesn't exist.
 Omitted (or `null`) means no restriction, exactly today's behaviour. `PATCH /api/v1/api-keys/<name>` with an
 explicit `{"allowed_tables": null}` clears an existing restriction, the same pattern the other grant fields
 use.
+
+**Functions the database defines are opaque.** A table-valued function that reads data (`read_parquet`, `url`,
+`table_changes`, ...) is already refused for a table-restricted key (it names no table the list could check); a
+*scalar* function the parser doesn't recognise, though, might be a user-defined function that reads whatever it
+likes. By default such a name is allowed (it may be a built-in the parser hasn't modelled). Set
+`refuse_unknown_functions: true` alongside `allowed_tables` to refuse any statement that calls a function
+QueryAPIGate doesn't recognise as a built-in, with `403 table_not_allowed`. Off by default, no effect without
+`allowed_tables`, and - like `allowed_tables` itself - defence in depth on top of a database user with only the
+rights it needs, not a replacement for one.
 
 ### Column masking
 
@@ -3275,6 +3309,11 @@ expand `SELECT *`; one computed from a masked column is masked as a whole (`lowe
 `/q/<name>` and `/execute_sql` in every format, paged or streamed, MCP tools and exports; a cached response is kept per
 set of rules. A query's own rules and the caller's are **unioned** - per column the strictest action wins - so a
 query-level mask can only ever tighten what a caller sees, never loosen it.
+
+**A query's own rules are the version's.** They apply to the version they were saved with, so a caller asking for an
+older one that was published (`?version=1`) gets it as it was then, unmasked. When you add a rule to hide something,
+delete the versions without it (`DELETE /api/v1/queries/{name}/versions/{n}`) - or put the rule on the callers' keys or
+roles, where it applies to every version.
 
 **Refused, never served unmasked** (`403 mask_unresolvable`, before the query runs): a result column that can't be
 traced - table functions, whole-row references (`SELECT c FROM customer c`), a table alias that renames columns,
@@ -3455,7 +3494,8 @@ instance and the cache to a miss, and taking every instance out at once when Red
 a degraded service. It says which check failed, never why (an error can name a host): the log has that. Both need no
 key and aren't rate limited; `/ready`'s answer is reused for a second, so probes cost the store at most a query a
 second. The MCP server and `queryapigate events` answer both on their own ports. The Helm chart, the Kubernetes
-manifest and the scale-out Caddyfile probe readiness on `/ready` and liveness on `/health`.
+manifest and the scale-out Caddyfile probe readiness on `/ready`. `/health` is answered by a request thread, so while slow
+queries hold all of them it waits: the chart checks that the API server's port accepts a connection instead.
 
 ## Observability
 
@@ -3915,6 +3955,147 @@ the last reported change.
 **Limits, for now:** re-runs count against quotas but not rate limits (the subscription itself does);
 `queryapigate events` runs the queries itself, so it needs the main server's database drivers and network access;
 and on a `jdbc` or `h2` connection a change to any table re-runs every live query on it.
+
+## Query steps
+
+> **Experimental** ([ADR 0040](adr/0040-multi-query-transactions.md)): a version's steps, `returns`, `for_each` and
+> dotted values, lists of objects, the `step_rows` error, a run's steps in history, the steps in a query flow, plan
+> check or write request may change before it graduates. Not in Postman exports.
+
+A saved query version can hold **steps** in place of one `sql`: up to 16 statements on its connection, run in order in
+one transaction, and committed only if every step succeeds. Callers see one API, `POST /q/{name}`, as for any saved
+query. A form that saves a record and the rows that point at it - a person and their contacts, an order and its
+lines - is then atomic on PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, H2 and other JDBC databases, written as plain
+`INSERT`s.
+
+~~~json
+{
+    "name": "register_person",
+    "connection_name": "crm",
+    "description": "Register a person and their contacts",
+    "steps": [
+        {"name": "person", "returns": "one",
+         "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email) RETURNING id"},
+        {"name": "contacts", "for_each": "contacts", "as": "contact", "returns": "none",
+         "sql": "INSERT INTO person_contact (person_id, kind, value) VALUES (:person.id, :contact.kind, :contact.value)"},
+        {"name": "saved", "returns": "one",
+         "sql": "SELECT p.id, p.full_name, COUNT(c.kind) AS contacts FROM person p LEFT JOIN person_contact c ON c.person_id = p.id WHERE p.id = :person.id GROUP BY p.id, p.full_name"}
+    ],
+    "parameters": {
+        "full_name": {"type": "str", "required": true},
+        "email": {"type": "str", "pattern": "[^@]+@[^@]+"},
+        "contacts": {"type": "list", "min_items": 0, "max_items": 20,
+                     "items": {"kind": {"type": "str", "enum": ["phone", "address"]},
+                               "value": {"type": "str", "max_length": 200}}}
+    },
+    "publish": true
+}
+~~~
+
+`POST /q/register_person` with `{"params": {"full_name": "Asha Rao", "email": "asha@example.com", "contacts": [{"kind":
+"phone", "value": "+91 98450 00000"}]}}` answers with the `saved` step's row.
+
+**A step** has a `name` (unique in the version) and one statement in `sql`, and may have:
+
+| Field | What it does |
+|---|---|
+| `returns` | How many rows the step must give back: `one`, `many` (the default) or `none`. Another number rolls the call back with `409 step_rows`. A step whose row a later step uses is `one`. |
+| `for_each`, `as` | Runs the step once per item of a list-of-objects parameter, in order; `as` names the item in the SQL (`for_each`'s name by default). No items, no runs. |
+| `max_affected_rows` | The most rows the step may change; more, and the call is rolled back with `409 too_many_rows_affected`. |
+
+The version's `result` names the step whose rows the call answers with - the last step by default.
+
+**Values.** A step's SQL takes the call's parameters as `:full_name`, a column of an earlier `returns: one` step's row
+as `:person.id`, and the current item's field as `:contact.kind`. All are bound by the driver, never written into the
+SQL text. Each is checked when the version is saved: an earlier step must name the column in its `RETURNING` or
+`SELECT` list (`RETURNING *` can't be used this way), and an item field must be in the list's `items`. Parameter names
+can't start with `qag__`, which holds these values internally.
+
+**A list of objects** is a `list` whose `items` are field rules, each with the rules a parameter has. Each item is
+checked before anything runs: `contacts[1].kind must be one of: phone, address` is a `400`, and nothing is written.
+`min_items` can be `0` for such a list. Only a step's `for_each` takes one; a plain saved query refuses it.
+
+**The new id on MySQL.** MySQL has no `RETURNING` (MariaDB 10.5+, PostgreSQL, SQLite 3.35+ and DuckDB have), so the
+id comes from a step of its own, on the same connection and in the same transaction:
+
+~~~json
+{"name": "insert_person", "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email)", "returns": "none"},
+{"name": "person", "sql": "SELECT LAST_INSERT_ID() AS id", "returns": "one"}
+~~~
+
+On SQLite before 3.35, `SELECT last_insert_rowid() AS id` does the same.
+
+**The new id on H2 and other JDBC databases.** One statement can insert and give the id back as rows - read when the
+version is saved, as `RETURNING` is:
+
+| Database | The step that inserts the person and gives `person.id` |
+|---|---|
+| H2, DB2 | `SELECT id FROM FINAL TABLE (INSERT INTO person (full_name) VALUES (:full_name))` |
+| SQL Server | `INSERT INTO person (full_name) OUTPUT INSERTED.id VALUES (:full_name)` |
+| Oracle, or any with a sequence | a step `SELECT person_seq.NEXTVAL AS id FROM dual`, then the insert with `:person.id` |
+
+Each is checked as the insert it is: a caller without writes is refused it. H2, Oracle and DB2 give an unquoted
+column's name in capitals (`ID`); `:person.id` finds it all the same.
+
+**What a call does, and what it answers:**
+
+| What failed | Answer |
+|---|---|
+| a parameter or an item breaks a rule | `400`, before anything runs |
+| the caller may not write, or a step touches a table or a write the caller's grant doesn't allow | `403`, with `step`, before anything runs |
+| the database refuses a step (a constraint, a foreign key) | `500 query_failed`, with `step` - and `item`, when its items ran one by one |
+| a step gave back the wrong number of rows | `409 step_rows`, with `step` |
+| a step changed more rows than its `max_affected_rows` | `409 too_many_rows_affected`, with `step` |
+| the time ran out | `504 query_timeout`: each statement is held to the time limit, and the call stops between steps once the limit has passed |
+
+In every case nothing is changed.
+
+- **Batched items.** A `for_each` step that is a plain `INSERT ... VALUES (...)`, with `returns: none`, sends its
+  items as one multi-row `INSERT` - one round trip for all of them, which counts once the
+  database is across a network. If it fails, the error names the step but not the item.
+- **Checked as any saved query.** Each step is checked on each call against the server's write setting, the caller's
+  write permission (a key's `allow_writes`, or a `queries` grant with `"allow_writes": true` for this query),
+  `allowed_write_ops` and `allowed_tables`. Masking applies to the rows of the answer.
+- **One call is one run:** one rate-limit count, one [`Idempotency-Key`](#retrying-a-write-idempotency-key) (the
+  whole transaction runs once), one entry in run history listing each step's `name`, `rows` and `ms`, and a trace span
+  per step. It can run as an [async job](#async-jobs), and live queries are told about each step's write.
+- **Its own connection only:** `?connection_name=` naming another is refused (`connection_fixed`).
+- **On H2 and JDBC connections** autocommit is off for the call's transaction. A generic `jdbc` connection sends a
+  `for_each` step's items one by one - Oracle, say, has no multi-row `VALUES` - and, as for any of its statements,
+  holds them to no time limit of its own: the call stops between steps once the limit has passed. Agents can't write
+  through them over MCP (as for one statement), and their plans aren't checked; Query flow shows what each step writes,
+  column by column, and the links between them, but not what a reading step does with its tables. Tested on H2, and on SQL Server 2022 through
+  Microsoft's JDBC driver.
+- **Isolation** is the database's default (READ COMMITTED on PostgreSQL, REPEATABLE READ on MySQL). On SQLite, a
+  steps transaction checks foreign keys (`PRAGMA foreign_keys=ON`), which SQLite otherwise leaves off. MySQL enforces a
+  foreign key written at table level, `FOREIGN KEY (person_id) REFERENCES person(id)`, and ignores one written inside a
+  column's definition.
+- **Not with** `cache_ttl` or `keyset`, and not streamed, paged by cursor, live or exported. A steps
+  query needs its `connection_name` - not ClickHouse, Trino or MongoDB - and uses only bound `:name` values, not
+  `{name}` text placeholders.
+- **Typed result columns** are the result step's, described without running a step - a write's `RETURNING` as the
+  `SELECT` it equals ([Typed result columns](#typed-result-columns)) - so `/openapi.json`, MCP's output schema and
+  `/catalog` type a steps query's rows as any query's, and `column_types` fills what the describe left `unknown`.
+- **Over MCP** a steps query is a tool, as any saved query is. One whose steps all read answers with its first page of
+  rows. One with a step that writes runs only as an agent's write
+  ([write tools](MCP.md#write-tools-agents-that-write-approved-by-a-person)): its author sets `agent_writes`, each
+  step that writes must be an `INSERT`, `UPDATE` or `DELETE` and nothing else (an `INSERT` alone for `"insert"`), and
+  the person approving sees every step, its SQL and the arguments. Each step that writes is held to its own
+  `max_affected_rows` - when it has none, to 1 row, or to its list's `max_items` for a `for_each` step; a query-level
+  `max_affected_rows` is refused. The write request has `steps` in place of `sql`, and `rows_affected` is every
+  writing step's rows together.
+- **Query flow** (`GET /api/v1/queries/{name}/versions/{version}/flow`) has each step's own flow under `steps` - with
+  `writes`, `for_each`, `as`, `gives` (the columns it gives back) and `changes` (what goes into each column, the
+  values named as written) - and `links`: each `:step.column` a later step
+  takes. **Plan check** (`POST .../plan`) explains each step that reads as the call runs it, a value from an earlier
+  step or an item bound to `'1'`; a step that writes isn't checked, and when every step writes it is `not_checked`.
+- **The Console** edits steps in New API and New version (What it runs: One statement or Steps): a card per step, and
+  under each the values it uses, linked to the earlier step or the list they come from. The SQL tab shows them
+  read-only, the Query flow which value goes into which column of which table, step by step, the Query plan each step's
+  check; the Run tab calls it with a JSON body (a list of objects as a JSON array), and Approvals shows a write
+  request's steps.
+
+A walkthrough: [Save a record and its children in one call](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/71-save-a-record-and-its-children-in-one-call.md).
 
 ## Async jobs
 
@@ -4462,8 +4643,8 @@ Both are off unless the server enables them (`QUERYAPIGATE_RATE_LIMIT`, `QUERYAP
 - **CORS.** For listed origins the server answers preflight (`OPTIONS`) requests and adds
   `Access-Control-Allow-Origin` to responses, exposing `X-Page`, `X-Page-Size`, `X-Has-More`, `X-RateLimit-*`
   (server-wide and per-key), `Retry-After`, `X-Request-Id`, `X-Cache`, `ETag`, `Deprecation` and `Link` to the page's
-  JavaScript. Allowed methods are `GET, POST, PATCH, DELETE, OPTIONS`; allowed request headers are `Content-Type`,
-  `X-API-Key`, `Authorization` and `X-Request-Id`. Credentials (cookies) are not used.
+  JavaScript. Allowed methods are `GET, POST, PUT, PATCH, DELETE, OPTIONS`; allowed request headers are `Content-Type`,
+  `X-API-Key`, `Authorization`, `X-Request-Id`, `Idempotency-Key`, `Prefer`, `If-Match` and `If-None-Match`. Credentials (cookies) are not used.
 
 ## Admin UI
 
@@ -4576,6 +4757,14 @@ database is down, the statement errors - never fails the save: `result_columns.e
 types: its statement becomes a temporary view, in an in-memory database that attaches the file read-only, and the
 view's declared types are read - plain columns get theirs, a `CAST` does on newer SQLite (3.45 does, 3.34 doesn't), an
 expression stays `unknown`, and SQLite doesn't enforce them unless the table is `STRICT`.
+
+**A query with [steps](#query-steps)** answers with its result step's rows, so that step is what is described, its
+dotted values (`:person.id`) bound to `NULL`. One that reads is described as it is. One that writes is never run:
+what it gives back is described as the `SELECT` it equals - `INSERT ... RETURNING id, full_name` as
+`SELECT id, full_name FROM <the table>`, as are SQL Server's `OUTPUT INSERTED.id` and H2's and DB2's
+`SELECT id FROM FINAL TABLE (INSERT ...)`. A result step that writes and gives back nothing has no columns, and one
+whose `RETURNING` reads another table (`UPDATE ... FROM`) isn't described. MySQL's `SELECT LAST_INSERT_ID() AS id` is
+a read, described as it is.
 
 **`column_types`** in a definition fills what a describe couldn't type - a MongoDB query's columns, an SQLite
 expression's: `{"total": "decimal"}`. It may only fill `unknown`: one the database contradicts refuses the save, with
@@ -4890,7 +5079,8 @@ events` and MCP tool calls - has the same shape:
 - **`request_id`** is also the response's `X-Request-Id` and appears on the server's log lines for the request, so
   a support conversation can find them. (`queryapigate events` errors have no `request_id`.)
 - Some errors add fields: `errors` (a map of parameter name to problem, for `param_invalid`, `param_required` and
-  invalid query definitions), `retry_after` (seconds, for `rate_limited`, also sent as `Retry-After`), `timeout`
+  invalid query definitions), `retry_after` (seconds, for `rate_limited` and the "try again shortly" refusals -
+  `too_many_concurrent`, `query_busy`, `pool_exhausted` - also sent as `Retry-After`), `timeout`
   (for `query_timeout`) and `detail`.
 - **`detail`** carries the database's own message when a query fails - except for a saved query (`/q/<name>`)
   called with a scoped key, which gets only the generic error, since the database's text
@@ -4920,9 +5110,11 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | Code | Status | Meaning |
 |------|--------|---------|
 | `invalid_body` | 400 | The request body isn't valid JSON, isn't an object, or has a field with a wrong value |
+| `invalid_steps` | 400 | A [query's steps](#query-steps) can't be saved: the message names the step and why |
 | `unknown_field` | 400 | The body has a field this route doesn't take |
 | `invalid_name` | 400 | A query, key, role, collection or connection name with characters it can't have |
-| `invalid_paging` | 400 | `page`/`page_size` not a positive whole number, or `page_size` over `QUERYAPIGATE_MAX_PAGE_SIZE` - or `cursor` and `page` together |
+| `sql_unreadable` | 400 | The statement can't be read as its database would read it - a string, quoted name or comment left open, or a form that versions of the database read differently - so it can't be checked, and isn't run |
+| `invalid_paging` | 400 | `page`/`page_size` not a positive whole number, `page` over 1,000,000,000,000, or `page_size` over `QUERYAPIGATE_MAX_PAGE_SIZE` - or `cursor` and `page` together |
 | `invalid_cursor` | 400 | `cursor` isn't one this query gave - from another query, or from before its keyset changed |
 | `cursor_unavailable` | 400 | A cursor on a query whose keyset column is masked for the caller - page it with `page` |
 | `invalid_idempotency_key` | 400 | `Idempotency-Key` isn't 1 to 255 visible ASCII characters |
@@ -4940,6 +5132,9 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `config_managed` | 409 | With `QUERYAPIGATE_CONFIG_LOCKED`, a change to something a configuration file manages - change it in the file |
 | `sql_required` | 400 | No SQL given |
 | `connection_required` | 400 | No connection named, and the saved query has none |
+| `connection_fixed` | 400 | A [query with steps](#query-steps) runs on its own connection only - not on another named in the call |
+| `steps_unsupported` | 400 | A [query with steps](#query-steps) is on a connection whose database can't run them (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, H2 and JDBC can) |
+| `not_exportable` | 400 | A [query with steps](#query-steps) can't be the query of an export |
 | `collection_required` | 400 | No collection named |
 | `table_required` | 400 | `/table_ddl` without `table` |
 | `multiple_statements` | 400 | More than one SQL statement |
@@ -4955,7 +5150,7 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `unauthorized` | 401 | Missing or wrong `X-API-Key` or bearer token |
 | `insufficient_scope` | 403 | On the MCP server: a valid access token that doesn't carry `QUERYAPIGATE_MCP_SCOPE` |
 | `admin_only` | 403 | Only an administrator may do this (manage the server, query or browse another database) |
-| `open_access_remote` | 403 | Open-access mode (no API key, administrator, JWT or MCP OAuth configured) answers only local clients; set `QUERYAPIGATE_API_KEY` to allow other hosts |
+| `open_access_remote` | 403 | Open-access mode (no API key, administrator, JWT or MCP OAuth configured) answers only local clients, asking for a local address (`localhost`, `127.0.0.1`) and not from another site's page; set `QUERYAPIGATE_API_KEY` to allow other hosts |
 | `role_forbidden` | 403 | The administrator's role can't do this; `capability` names what it needed, `role` the caller's role. For a move or merge that would widen access, `gaining` lists the keys and roles |
 | `workspace_required` | 403 | An administrator with no role in the workspace the call is for - only in others, which `workspaces` lists ([Workspaces](#workspaces)) |
 | `connection_forbidden` | 403 | This key may not use this connection |
@@ -5016,20 +5211,21 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `approval_pending` | 409 | An agent's write isn't approved yet |
 | `approval_rejected` | 403 | A person rejected the agent's write; the message gives their reason |
 | `approval_expired` | 409 | The agent's write wasn't approved, or run once approved, in time - ask again |
-| `approval_mismatch` | 403 | The arguments aren't the ones a person approved - an approval is for exactly one write |
+| `approval_mismatch` | 403 | The arguments aren't the ones a person approved - or the query, its connection or what the caller may do has changed since: an approval is for exactly one write |
 | `write_request_closed` | 409 | Approving or rejecting a write request that isn't pending |
 | `write_running` | 409 | That approved write is running now |
 | `own_write` | 403 | Approving or rejecting a write asked for under your own name - another approver must |
 | `too_many_pending_writes` | 429 | An agent has 100 writes waiting for approval already |
-| `idempotency_conflict` | 409 | An insert's idempotency key was used before with other arguments |
+| `idempotency_conflict` | 409 | An insert's idempotency key was used before with other arguments, or before the query, its connection or the caller's grants changed |
 | `idempotency_in_progress` | 409 | A write with this `Idempotency-Key` is still running; retry when it finishes (`Retry-After: 1`) |
 | `idempotency_response_not_kept` | 409 | This `Idempotency-Key`'s write already ran, and its answer was too large to keep |
 | `query_sunset` | 410 | The saved query's `sunset` has come: it no longer answers. The message names its successor, if it has one |
-| `too_many_rows_affected` | 409 | An agent's write would have changed more rows than its query's `max_affected_rows` - rolled back, nothing changed |
+| `too_many_rows_affected` | 409 | An agent's write, or a [step](#query-steps), would have changed more rows than its `max_affected_rows` - rolled back, nothing changed |
+| `step_rows` | 409 | A [step](#query-steps) gave back another number of rows than its `returns` says - rolled back, nothing changed |
 | `last_owner` | 409 | The change would leave no active owner while `QUERYAPIGATE_API_KEY` isn't set |
 | `examples_conflict` | 409 | Loading the examples would overwrite things that aren't examples |
 | `precondition_failed` | 412 | `If-Match` names a version of the resource that is no longer current |
-| `idempotency_key_reused` | 422 | This `Idempotency-Key` was used with another request - a new write needs a new key |
+| `idempotency_key_reused` | 422 | This `Idempotency-Key` was used with another request, or before the caller's grants changed - a new write needs a new key |
 | `rate_limited` | 429 | Over `QUERYAPIGATE_RATE_LIMIT` or the key's own `rate_limit`; retry after `retry_after` seconds |
 | `quota_exceeded` | 429 | The caller's usage quota for this period is used up; `quota` says which (`calls`, `rows`), `resets_at` when it resets |
 | `too_many_concurrent` | 429 | The caller already has `max_concurrent` queries running; retry when one finishes (`Retry-After: 1`) |
@@ -5038,6 +5234,7 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `result_shape_changed` | 500 | An export's value doesn't fit its column's described type: the query's result has changed shape - describe it again |
 | `query_busy` | 429 | The saved query already has its own `max_concurrent` runs in progress, across every caller; retry when one finishes (`Retry-After: 1`) |
 | `query_share` | 503 | The saved query is slow right now and already holds its share of this server process's request threads (`QUERYAPIGATE_QUERY_SHARE`); retry when one of its runs finishes (`Retry-After: 1`) |
+| `pool_exhausted` | 503 | The connection is at its `max_connections` limit of queries at once (per process); retry when one finishes (`Retry-After: 1`) |
 | `jobs_disabled`, `webhooks_disabled` | 404 | [Async jobs](#async-jobs) are off on this server (`QUERYAPIGATE_JOBS`); a webhook's test send while [webhooks](#webhooks) are off (`QUERYAPIGATE_WEBHOOKS`) - they can be set up, and wait |
 | `too_many_jobs` | 429 | The caller already has `QUERYAPIGATE_JOB_MAX_QUEUED` jobs queued or running; retry when one ends |
 | `job_not_found` | 404 | No such job - or it's another caller's |
@@ -5290,6 +5487,11 @@ listed as a tool with `readOnlyHint: false` and `destructiveHint: true`. `execut
 - **`max_affected_rows`** (default 1) - the write runs in a transaction, rolled back when it changed more rows
   (`too_many_rows_affected`, nothing changed). On MySQL, keep these queries on InnoDB tables: a MyISAM table can't be
   rolled back.
+- **A query with steps** ([experimental, ADR 0040](API.md#query-steps)) can be a write tool too: every step runs in
+  one transaction, each step that writes is an `INSERT`, `UPDATE` or `DELETE` and nothing else (an `INSERT` alone for
+  `"insert"`), and each is held to its own `max_affected_rows` - 1 row when it has none, or its list's `max_items` for
+  a `for_each` step. The approver sees every step, and `rows_affected` adds up what they changed. A steps query whose
+  steps all read is an ordinary tool.
 - What it returns (`RETURNING`) is masked like any read. Every request is kept 30 days (`GET /api/v1/write-requests`, with `counts`: how many are in each status);
   the run is in history with `request` and `approved_by`; approvals and rejections are in the audit log.
 - `QUERYAPIGATE_CONSOLE_URL` (`https://data.example.com`) makes `approve_at` a full link; without it, it's the Console
@@ -5997,7 +6199,7 @@ SQL editor, the demo video and the architecture.
 </td>
 <td width="50%">
 <a href="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-template-search.png">
-<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-template-search.png" alt="Using the Search with optional filters template: numbered sections for the connection and table (examples, rental) with film joined to it by its foreign key, the columns a caller may filter on - grouped by table, film's category among them - the columns it answers and its order; beside them, the SQL they make, a JOIN and each filter written (:category IS NULL OR film.category = :category), its optional typed parameters, the cursor it pages by, and Open in New API">
+<img src="https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/api-template-search.png" alt="Using the Search with optional filters template: numbered tabs - where it reads (examples, rental, with film joined to it by its foreign key), what a caller may filter on, what it answers and its order - the filters tab open, its columns grouped by table, film's category among them; beside them, the SQL they make, a JOIN and each filter written (:category IS NULL OR film.category = :category), its optional typed parameters, the cursor it pages by, and Open in New API">
 </a>
 <br><sub>A template, used: pick the table, join its related ones, make a few choices, see the SQL and parameters - and New API opens filled in</sub>
 </td>
@@ -9392,7 +9594,9 @@ Every request carries (or omits) an `X-API-Key` header, checked once per request
 If `QUERYAPIGATE_API_KEY` is never set, no scoped keys or administrators exist, and JWT and MCP OAuth are off,
 QueryAPIGate treats every caller as an implicit, unrestricted admin - but **answers local (loopback) clients only**.
 A request whose real socket peer isn't a loopback address is refused `403 open_access_remote`, pointing the operator
-at `QUERYAPIGATE_API_KEY`. The peer is the actual TCP connection, read before `ProxyFix`, so a forged
+at `QUERYAPIGATE_API_KEY`. So is one whose `Host` isn't a loopback name, or whose `Origin` is another site's
+(`QUERYAPIGATE_CORS_ORIGINS` aside): a page open in a browser on the same machine connects from loopback too, and DNS
+rebinding lets it read the answers. The peer is the actual TCP connection, read before `ProxyFix`, so a forged
 `X-Forwarded-For` can't make a remote caller look local; an address that can't be parsed (or none, as over a Unix
 socket) counts as remote. The public endpoints (`/health`, `/`, `/docs`, `/openapi.json`, the Console shell) stay
 reachable, as they are even when a key is set.
@@ -9637,21 +9841,28 @@ This is the part worth being the most precise about, because it's also the part 
   into the target driver's native paramstyle and hands values to the driver separately from the SQL text -
   the same mechanism that makes parameterized queries safe in any language. Values never become part of
   the SQL string, so this path has no SQL-injection surface by construction.
-- **The read-only / single-statement guard is a regex-based classifier, not a SQL parser.** It strips
-  string literals and comments (dialect-aware - MySQL/ClickHouse honor backslash escapes inside string
-  literals by default, PostgreSQL/SQLite/H2 do not, and the guard accounts for the difference), checks for
-  a bare `;` outside what's left to block multi-statement smuggling, and classifies the leading keyword
+- **The read-only / single-statement guard is a regex-based classifier, not a SQL parser.** It sets aside the
+  statement's strings, quoted names and comments, checks what's left for a bare `;`, and classifies the leading keyword
   against an allow-list when writes aren't permitted - then looks behind a read-only one for writes it can hide: a
-  writable CTE (`WITH d AS (DELETE ... RETURNING *) SELECT ...`), the statement `EXPLAIN ANALYZE` runs, and
-  `SELECT ... INTO`. The same rule covers a key's `allowed_write_ops`. PostgreSQL, MySQL, ClickHouse and SQLite
-  connections also run read-only queries read-only in the database (a read-only transaction on PostgreSQL and MySQL,
-  a read-only setting or file mode on ClickHouse and SQLite), so the database refuses a write even if the guard
-  missed it; **DuckDB, H2 and JDBC connections are opened read-write, so there the guard is the only lock** - the
-  case where 0.16 closed a real gap (`EXPLAIN ANALYZE DELETE` ran on DuckDB with writes off). **This is explicitly
-  documented as defence in depth,
-  not a substitute for least-privileged database grants** - a regex can approximate a SQL parser's
-  boundaries but can never fully replace one, and the project has already found and fixed a real gap of
-  exactly this kind (see below).
+  writable CTE (`WITH d AS (DELETE ... RETURNING *) SELECT ...`), the statement `EXPLAIN ANALYZE` runs, a locking or
+  file-writing clause, and `SELECT ... INTO`. The same rule covers a key's `allowed_write_ops`.
+- **It reads the text as the connection's own database does.** Where strings and comments begin and end differs by
+  database, and wherever the guard and the database disagree, a second statement can hide. So each database has its own
+  rules, taken from its lexer (`queryapigate/sqltext.py`); a JDBC connection's come from its URL, and one whose URL
+  names no database we know must pass every database's. A statement the rules can't account for in full - a string or
+  comment left open, comments nested where versions disagree - is refused, `400 sql_unreadable`, never guessed at.
+  `tests/test_sql_reading.py` holds the rules to what real servers do, on every change.
+- **The server enforces it too, where it can.** Read-only queries run in a read-only transaction on PostgreSQL and
+  MySQL, and with a read-only setting or file mode on ClickHouse and SQLite. And one statement is all a call can run,
+  by a second lock the guard has no part in: MySQL and MariaDB are connected without multiple statements, PostgreSQL
+  has read-only text opened as a single query before it runs, DuckDB's own parser counts the statements, H2 and JDBC
+  connections run with autocommit off, so a write that got through isn't kept. One limit is known: on SQL Server,
+  which runs several statements with nothing between them, SQL that commits for itself defeats that last one, and the
+  guard stands alone there. **This is defence in depth, not a substitute for least-privileged database grants**: give
+  each connection a database user that can do no more than its callers should.
+- **Functions are the database's to refuse.** A `SELECT` can call anything its user may execute - H2's `FILE_READ` and
+  `CSVREAD`, PostgreSQL's `pg_read_file` for a superuser, a procedure with side effects. The guard doesn't know them;
+  the connection's user decides.
 - **`allowed_tables` uses a real parser** (`sqlglot`) specifically because table extraction has to be
   correct, not just approximately right - a key restricted to certain tables is refused entirely rather
   than let through on a best-effort guess when the dialect can't be parsed reliably (H2/JDBC).
@@ -9673,8 +9884,10 @@ This is the part worth being the most precise about, because it's also the part 
 - **DuckDB file access is enforced by DuckDB itself.** A DuckDB connection reads only its `allowed_paths` - none by
   default - because each connection's configuration is locked as it opens (`enable_external_access = false`, the
   allowed paths, `lock_configuration`): no SQL can reach another file, URL or extension, or change the setting back.
-  Object-storage prefixes are a second lock behind the credentials' own permissions, since an S3-compatible server
-  could resolve `..` in a key; web addresses must name files for the same reason. DuckDB also lets a connection read
+  Object-storage prefixes are a second lock behind the credentials' own permissions. On a connection that has one, a
+  path with a `?` or `..` is refused before DuckDB sees it, wherever the statement puts it: either could send the
+  request, signed with the connection's credentials, to another server or out of the prefix. Web addresses must name
+  files for the same reason. DuckDB also lets a connection read
   the folder it spills to, so each in-memory one has its own, inside a folder only the server's user can open.
 - **A local-folder destination is off unless the operator turns it on** (`QUERYAPIGATE_EXPORT_DIRS`), can only be a
   folder inside one listed there, and is never the server's home - so an administrator can't write a file over the
@@ -9709,10 +9922,12 @@ This is the part worth being the most precise about, because it's also the part 
   risks: credentials that can write more than the prefix (scope them, as for reading), and *what* is delivered -
   defining an export decides who receives which data, so only owners and admins may (`exports.write`), and every
   change to one is audited; a developer may only run one already defined.
-- **Older `{name}` text placeholders are string substitution**, not parameterization - restricted to a
-  narrow safe-character pattern (digits and plain text only) specifically because they're substituted
-  directly into the SQL text. Prefer `:name` bound parameters; `{name}` exists for cases (identifiers,
-  table/column names) that can't be a bind parameter in any SQL dialect.
+- **Older `{name}` text placeholders are string substitution**, not parameterization, so what a value may be depends on
+  where it lands. Inside quotes: letters, digits, whitespace and a few marks that can't end the quote. Outside them:
+  a number, a name (`price`, `shop.orders`), or a comma-separated list of those with `ASC`/`DESC` - never words that
+  could be SQL, unless the query's author listed that very text in the parameter's `enum` or made it the default. A
+  value can't join its neighbours into a comment either. Prefer `:name` bound parameters; `{name}` exists for what
+  can't be a bind parameter in any SQL dialect (a column to sort by).
 
 **A real bypass was found and fixed, and is worth citing as the honest version of "defence in depth":**
 the fuzz test suite (`tests/test_sql_guard_fuzz.py`) documents that MySQL/ClickHouse's backslash-escape
@@ -9722,6 +9937,12 @@ earlier, dialect-naive version of the guard. It happened not to be exploitable i
 but the project's own account of it calls it "a real failure of an explicitly documented guarantee" that
 "directly undermined auditability" - which is why the guard is now dialect-aware and exercised by a fuzz
 test on every change, not just trusted to keep working.
+
+**And again, in the audit of 2026-12-16:** backslashes were one difference among many. Comments, quoting and
+placeholders that a database reads in its own way let a caller who may only read run a second statement on PostgreSQL,
+DuckDB, MySQL, MariaDB, H2 and SQL Server, where the connection's user could write. Fixed in 0.61.0 by the per-database
+rules and the second locks above. The lesson kept: a rule about a database's text is worth nothing until that database
+has been asked, so the tests now ask.
 
 ### MongoDB: a find() and nothing else
 
@@ -9899,7 +10120,8 @@ only when started: nothing changes for a deployment that doesn't. It isn't in th
   in the boundary review of 2026-11-20).
 - **The client's address is the client's.** With the secret, `X-QAG-Peer` carries the client's own socket address,
   and Python takes it as the real peer before `ProxyFix`. So open-access mode's loopback rule, a key's `allowed_ips`
-  and `QUERYAPIGATE_TRUST_PROXY` judge the client, not the data plane's loopback connection. A peer that isn't an IP
+  and `QUERYAPIGATE_TRUST_PROXY` judge the client, not the data plane's loopback connection. A request's `Connection`
+  header can't name away the headers that say who sent it (`X-Forwarded-For` and the like). A peer that isn't an IP
   address counts as remote.
 - **Parameter values go into the SQL as literals,** as psycopg2 and mysql-connector do, so the quoting is the
   injection boundary. PostgreSQL strings are sent as pure-ASCII `E'...'` with `\u` escapes, and MySQL strings as
@@ -9909,10 +10131,11 @@ only when started: nothing changes for a deployment that doesn't. It isn't in th
 - **Its runs are recorded by Python.** The data plane reports each served run to `/internal/dataplane/runs`, with the
   secret and `X-QAG-Own`, and Python writes its history, event and metrics. Python trusts those entries: whoever
   holds the secret can write run history - the data plane, and nothing that only reaches it. Runs the data plane can't queue, and reports Python doesn't take, are counted as dropped in
-  `/metrics`, never lost silently. On SIGTERM it sends what it still holds before it exits, for up to 10 seconds, as
-  Python's own history writer flushes at exit; a hard kill loses up to one flush interval of runs, as Python's does.
+  `/metrics`, never lost silently. On SIGTERM it stops accepting, lets calls being answered finish for up to 20 seconds, and sends the
+  runs it still holds before it exits, for up to 10 more, as Python's own history writer flushes at exit; a hard kill loses up to one flush interval of runs, as Python's does.
 - **Resource use before the key is checked is bounded.** The data plane reads a request's body itself only when it
-  has a Content-Length of at most 64 KiB; anything larger, or chunked, streams through to Python unread. A connection
+  has a Content-Length of at most 64 KiB; anything larger, or chunked, streams through to Python unread - and
+  the body has 30 seconds to arrive. A key or query name that doesn't exist is never kept in the metadata cache. A connection
   whose database can't be reached is left to Python for 30 seconds, rather than each call waiting on a connect.
 - **A query's share of the pool (ADR 0036)** is about capacity, not access: a slow query waits for one of its own
   connections in the data plane, and is refused (`503 query_share`) past its share of Python's threads. A stream is
@@ -10249,7 +10472,8 @@ someone else, a queue that fills the store.
   MCP and live queries ignore the preference.
 - **A job is its caller's.** Its id is `job_` and 128 random bits, but ownership, not secrecy, protects it: another
   caller gets `404 job_not_found` by id and never sees it listed. An administrator with `jobs.read` sees status only -
-  never the call's parameters, SQL or result; with `jobs.cancel` may cancel it, audited.
+  never the call's parameters, SQL or result; with `jobs.cancel` may cancel it, audited. A signed-in user is known by
+  their subject: a later token of theirs with other claims sees the jobs sent with the earlier one.
 - **Bounded:** `QUERYAPIGATE_JOB_MAX_QUEUED` jobs per caller, `QUERYAPIGATE_JOB_RESULT_MAX_BYTES` per result (gzipped),
   kept `QUERYAPIGATE_JOB_RETENTION_HOURS`; the record a week; `QUERYAPIGATE_JOB_WORKERS` at a time per process, never on
   request threads.
@@ -10269,10 +10493,13 @@ A webhook makes the server send requests to a URL an administrator chose: the se
   holder can already read - and never another workspace's.
 - **Where it may point:** `https://` only (`http://` to `localhost` only with `QUERYAPIGATE_WEBHOOK_ALLOW_HTTP`). The
   host is resolved when each request is made, and every address must be global: loopback, RFC 1918 and RFC 4193,
-  link-local (`169.254.169.254`), CGNAT, multicast, unspecified and IPv4-mapped forms of them are refused unless the
+  link-local (`169.254.169.254`), CGNAT, multicast, unspecified, and IPv6 addresses that carry one of them (IPv4-mapped,
+  NAT64, 6to4, Teredo) are refused unless the
   host is listed in `QUERYAPIGATE_WEBHOOK_ALLOWED_HOSTS`. The socket connects to the address checked - one lookup per
   request, so DNS rebinding between check and connect has nothing to rebind - and TLS verifies the certificate
   against the name. Tested against a resolver that answers a private address on its second lookup.
+- **A slow receiver delays only itself:** a request has 10 seconds in all, not per byte, and webhooks are delivered
+  independently of each other.
 - **Nothing comes back:** no redirect is followed; at most 4 KiB of the response is read and discarded; only its
   status, or the connection's error, is kept. A response can't reach the API.
 - **Through a proxy** (`HTTPS_PROXY`), the request is `CONNECT host:port` after the same local check, and the proxy
@@ -12925,9 +13152,10 @@ here is saved yet.
 
 Click **Save as API**, in the toolbar beside **Run**. It opens the **New API** screen with what you tried
 already in it: the SQL, `examples` as its connection, and `query_parameters` holding `{"rating": {"type": "str"}}` -
-each parameter typed as you ran it. **← API Designer** at the top takes you back with your query as you left it.
+each parameter typed as you ran it. Its sections are tabs - the API, what it runs, parameters, collection and tags,
+results - with **Next** at the foot of each. **← API Designer** at the top takes you back with your query as you left it.
 
-[![The New API screen opened from API Designer: Filename films_by_rating, Author and the description filled in, Default connection examples, this guide's SQL under What it runs, and the Summary on the right - GET /q/films_by_rating, examples (sqlite), :rating - with Cancel, Save as draft and Save](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)
+[![The New API screen opened from API Designer, its API tab: Filename films_by_rating, Author and the description filled in, Default connection examples; tabs for What it runs, Parameters (1), Collection and tags and Results beside it, and the Summary on the right - GET /q/films_by_rating, examples (sqlite), :rating - with Cancel, Save as draft and Save](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-01-save-as-api.png)
 
 *New API, filled in from API Designer.*
 
@@ -13659,10 +13887,11 @@ text (the same mechanism every language's "parameterized query" refers to). It h
 surface by construction: a value can contain literally anything - quotes, semicolons, `DROP TABLE`, doesn't
 matter - because it's never parsed as SQL syntax at all.
 
-**`{name}` is substituted as text**, before the query runs - because of that, its value is restricted to
-numbers, booleans, or a string made only of letters, digits, whitespace and `. , : @ % + / -` (anything
-else, including a `--` comment sequence, is rejected outright). Use it only for what `:name` structurally
-can't express - an identifier (`ORDER BY {sort_col}`, a column or table name - never data), since a bound
+**`{name}` is substituted as text**, before the query runs - because of that, its value is restricted by where it
+stands. Outside quotes it may be a number, a boolean, a name (`price`, `shop.orders`), or a comma-separated list of
+those with `ASC`/`DESC`; inside quotes, letters, digits, whitespace and `. , : @ % + / -`. Anything else is rejected,
+unless the parameter's `enum` lists that exact text or it is its `default`. An `enum` is the better way anyway: it says
+which columns a caller may sort by. Use it only for what `:name` structurally can't express - an identifier (`ORDER BY {sort_col}`, a column or table name - never data), since a bound
 parameter can only ever stand in for a *value*, never for SQL syntax itself.
 
 **One real, verified difference worth knowing**: `{name}` text placeholders only work in a **saved**
@@ -14746,11 +14975,11 @@ curl -X POST http://127.0.0.1:5000/api/v1/roles -H 'X-API-Key: demo-key' -H 'Con
 
 (`orders_by_status` is the query from [Give an external partner access to one query](14-give-a-partner-one-query-only.md).)
 
-In the Console: **Access → Roles → New role** opens a screen of its own (`/roles/new`). The grants are in sections -
+In the Console: **Access → Roles → New role** opens a screen of its own (`/roles/new`). The grants are in tabs -
 what it can reach, writes and tables, masking, limits, network - with a summary beside them of what keys made from
 it will be able to do, and **Create role** under it. Editing a role later opens in a side panel.
 
-[![The New role screen: its Role section with the name partner, then what it can reach; the summary beside the form lists its connections, saved queries, a rate limit of 100/minute and the addresses it may call from, a caution that it reaches every connection, and Create role under it](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)
+[![The New role screen on its Limits tab: a rate limit of 100/minute, with the Role, What it can reach, Writes and tables, Masking and Network tabs beside it; the summary beside the form, for the role named partner, lists its connections, saved queries, a rate limit of 100/minute and the addresses it may call from, a caution that it reaches every connection, and Create role under it](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-15-new-role.png)
 
 *Access → Roles → New role.*
 
@@ -14912,6 +15141,18 @@ tables.
   (`table_not_allowed`): they name no table the list could check. Pure generators (`range`, `numbers`,
   `generate_series`, `unnest`) are fine. On DuckDB, give files a name with a view and list the view
   ([guide 41](41-publish-files-in-s3-as-an-api.md)).
+- **Functions the database defines (UDFs) are opaque** - the table guard can't see which tables they read. By
+  default a scalar function name it doesn't recognise is allowed (it may be a built-in the parser hasn't modelled);
+  set **`refuse_unknown_functions: true`** alongside `allowed_tables` to refuse any statement that calls a function
+  QueryAPIGate doesn't recognise as a built-in (`403 table_not_allowed`). Turn it on for keys whose SQL should touch
+  only the listed tables and nothing a UDF could reach behind them; leave it off if the key legitimately calls
+  dialect-specific functions the parser doesn't yet know. It has no effect without `allowed_tables`.
+
+  ```bash
+  curl -X PATCH http://127.0.0.1:5000/api/v1/api-keys/support-desk -H 'X-API-Key: demo-key' \
+    -H 'Content-Type: application/json' \
+    -d '{"allowed_tables": ["orders", "customers"], "refuse_unknown_functions": true}'
+  ```
 
 `allowed_tables` is defence in depth on top of a database user with only the rights it needs - not a replacement for
 one.
@@ -15178,7 +15419,7 @@ In the Console, the **New API key** screen (API keys → New API key) has an **E
 a key's Edit has it too. A key created from a [role](15-create-a-role.md) can have its own expiry as well:
 `{"name": "acme", "role": "partner", "expires_at": "2026-12-31"}`.
 
-[![The New API key screen: its Key section with the name acme-reporting and the Expires date filled in beside it, with the hint: valid through the end of this date, blank for never; the summary beside the form says when it expires](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)
+[![The New API key screen: its Key tab with the name acme-reporting and the Expires date filled in beside it, with the hint: valid through the end of this date, blank for never; the summary beside the form says when it expires](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-19-new-api-key.png)
 
 *The Expires field beside the key's name, and the summary saying when it expires.*
 
@@ -16229,7 +16470,7 @@ press the button, never on its own. It says one of:
 | | Result |
 |---|---|
 | No MCP server running | *Not reachable on port 5001* |
-| `queryapigate mcp` running | *Running, v0.60.0* - and, when that differs from the Console's server, *the Console runs v...* |
+| `queryapigate mcp` running | *Running, v0.61.0* - and, when that differs from the Console's server, *the Console runs v...* |
 | Something else on that port | *Something else answers on port 5001* |
 
 > These are the values the *Console's* server was started with - start both processes with the same variables (one
@@ -16269,7 +16510,7 @@ match yours, its own docs say where the URL and header go.
 
 ```bash
 curl http://127.0.0.1:5000/api/v1/mcp/status -H 'X-API-Key: demo-key'
-# {"reachable": true, "port": 5001, "version": "0.60.0"}
+# {"reachable": true, "port": 5001, "version": "0.61.0"}
 
 curl http://127.0.0.1:5000/api/v1/mcp/server -H 'X-API-Key: demo-key'
 # {"port": 5001, "resource_url": null, "oauth": false, "max_rows": 200, "writes": false, ...}
@@ -16295,7 +16536,7 @@ curl http://127.0.0.1:5000/api/v1/api-keys/example-partner/mcp-tools -H 'X-API-K
 
   ```bash
   curl http://127.0.0.1:5001/health
-  # {"status": "ok", "version": "0.60.0"}
+  # {"status": "ok", "version": "0.61.0"}
   ```
 
 - **Running, not serving every client.** *Running* means `queryapigate mcp` answers its `/health` on this host - not
@@ -16747,7 +16988,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: export
-              image: ghcr.io/anantharajuc/queryapigate:0.59.0
+              image: ghcr.io/anantharajuc/queryapigate:0.61.0
               command: ["queryapigate", "export", "example_rentals_since", "--out", "/exports/{name}_{date}.csv"]
               envFrom:
                 - secretRef:
@@ -16878,7 +17119,7 @@ queryapigate/
 ```yaml
 services:
   queryapigate:
-    image: ghcr.io/anantharajuc/queryapigate:0.59.0   # pin a version - upgrades should be deliberate
+    image: ghcr.io/anantharajuc/queryapigate:0.61.0   # pin a version - upgrades should be deliberate
     restart: unless-stopped
     env_file: .env
     environment:
@@ -17182,11 +17423,11 @@ From the changelog's [versioning policy](../CHANGELOG.md#versioning-and-compatib
 3. **Pin the target version** - never upgrade by accident:
 
    ```bash
-   pip install "queryapigate[server,postgres]==0.59.0"      # not just "queryapigate"
+   pip install "queryapigate[server,postgres]==0.61.0"      # not just "queryapigate"
    ```
 
    ```yaml
-   image: ghcr.io/anantharajuc/queryapigate:0.59.0           # not :latest
+   image: ghcr.io/anantharajuc/queryapigate:0.61.0           # not :latest
    ```
 
 ## During: just start it
@@ -17591,11 +17832,46 @@ connection idle for more than a few seconds is checked before reuse, and a dead 
 
 The most connections QueryAPIGate holds to one database is roughly:
 
-- **busy:** threads × processes (8 × 1 in the Docker image), plus one per streamed export in progress;
-- **idle:** `QUERYAPIGATE_POOL_SIZE` × processes, per connection that points at that database.
+- **busy:** one for each call running at that moment, so at most `C` per process - its request threads
+  (`QUERYAPIGATE_THREADS`, 8) plus its job workers (`QUERYAPIGATE_JOB_WORKERS`, when jobs are on). A streamed export
+  holds a request thread, so it is already counted;
+- **idle:** up to `P` (`QUERYAPIGATE_POOL_SIZE`, which follows the thread count unless you set it) for each *distinct
+  setting*: another connection to the same database, another `database` picked for it, and read-only and read-write
+  calls each keep a pool of their own.
 
-Add `queryapigate mcp` and `queryapigate events` processes if they query the same database, and keep the total below
-the database's `max_connections` - leaving room for everything else that uses it.
+With `K` such settings in use, count for each kind of process:
+
+| Process | Connections to one database, at most |
+|---|---|
+| each API server | `C + (K − 1) × min(P, C)` |
+| each data plane | `QUERYAPIGATE_DATAPLANE_POOL_SIZE` (16) for each connection: it runs reads only |
+| each `queryapigate mcp` | the same, with `C` its `QUERYAPIGATE_THREADS` |
+| each `queryapigate events` | the same, with `C` the live queries it runs at once |
+| each scheduled `queryapigate export` | 1 |
+
+Multiply by how many of each you run - plus one API server while a rolling upgrade replaces them - and keep the total
+below the database's `max_connections`, leaving room for everything else that uses it. An example: three API servers
+with 8 threads, one connection used both ways (`K` = 2), and one MCP server: 4 × (8 + 8) + (8 + 8) = 80. With the data
+plane on, 4 × 16 more - where a smaller `QUERYAPIGATE_DATAPLANE_POOL_SIZE`, or a pooler such as PgBouncer in front of the
+database, is usually the better answer than a larger `max_connections`.
+
+## Capping one connection's concurrency
+
+The settings above size the pool as a whole. One *connection* can also set its own cap - `max_connections`, in the
+connection's definition (the API, or the Console's connection form) - on how many queries may use it at once:
+
+~~~bash
+curl -X PATCH http://127.0.0.1:5000/api/v1/connections/reporting-db -H 'X-API-Key: admin' \
+  -H 'Content-Type: application/json' -d '{"max_connections": 10}'
+~~~
+
+A query that would be the 11th gets `503 pool_exhausted` (`Retry-After: 1`) rather than opening another socket - so a
+burst against one database can't exhaust its server-side connection limit or starve other connections. Read-only and
+read-write calls to that connection share the one count, and it is a per-process cap, like the pool itself: with
+several QueryAPIGate processes, each enforces it on its own. It is enforced while pooling is on
+(`QUERYAPIGATE_POOL_SIZE > 0`); null (or omitting it) means no cap. Use it for a database with a tight connection
+budget, or one connection you want to keep from crowding out the rest; leave it unset otherwise and let the thread
+count bound concurrency.
 
 Symptoms and what to change:
 
@@ -18268,8 +18544,25 @@ curl http://127.0.0.1:5000/api/v1/me -H 'X-API-Key: qagadm_9-2f...'
 | `developer` | people who write the APIs | saved queries and collections, SQL on every connection - no keys, no connection changes |
 | `auditor` | security, compliance | read everything that describes the server (audit log, history, keys, connections) - no SQL at all |
 
-In the Console: **Access → Administrators → New administrator**. Their first token, valid for 90 days, is shown
-once - hand it over the way you'd hand over a password. Or with the API:
+In the Console: **Access → Administrators → New administrator** opens a screen of its own, in tabs: their account,
+a server-wide role (or none - *workspaces only*), a role in each [workspace](60-give-each-team-its-own-workspace.md),
+what those roles let them do area by area, the databases they can run SQL on, and their first token - 90 days by
+default, its label and expiry yours to set. The token is shown once - hand it over the way you'd hand over a password.
+Or with the API:
+
+[![The New administrator screen on its What they can do tab: grace, with no server-wide role, an auditor in catalogue and a developer in payments - a table of areas (Run SQL, saved queries, connections, API keys and roles, exports, webhooks, cache, approvals, audit log, configuration file, settings, administrators, workspaces, re-encrypt secrets) and what each role allows there; the summary beside it says she runs SQL in payments only](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-new-administrator.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-new-administrator.png)
+
+*New administrator: what their roles let them do, workspace by workspace.*
+
+**Data access** lists the connections each of their workspaces holds that they can run SQL on. An administrator's data
+role reaches every connection of a workspace it's held in - there is no per-connection or per-table limit for an
+administrator. To keep someone to some databases, put those connections in a workspace of their own and give them a
+role there alone (or narrow what each connection's database user can read). API keys and roles - for apps and
+partners - can be limited to connections ([guide 13](13-set-up-a-scoped-api-key.md)) and tables ([guide 16](16-restrict-a-key-to-tables.md)).
+
+[![The New administrator screen on its Data access tab: in payments, orders-db and any connection added later, every table its database user can read; a note on keeping someone to some databases](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-new-administrator-data.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-new-administrator-data.png)
+
+*New administrator → Data access.*
 
 [![The Administrators screen: alice (Owner), bob (Developer) and carol (Auditor), and three example members with only a workspace role in example-stores - each with a ring of their initial, their email, their role, their workspaces, Active, when they were created and last seen, a token count, and Tokens and more actions, with a New administrator button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-administrators.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-43-administrators.png)
 
@@ -18627,7 +18920,7 @@ A rule names a **source column** - `table.column`, or `schema.table.column`, wit
 The strictest rule that applies wins (`drop` > `null` > `mask` > `hash`). In the Console: **API keys → New API key →
 Masking**; keys and roles with rules carry a **masked** tag, in their tables and on the Access map.
 
-[![The Masking section of the New API key screen: a rule masking customer.email, with an Add a masking rule button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)
+[![The Masking tab of the New API key screen: a rule masking customer.email, with an Add a masking rule button](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-45-column-masking.png)
 
 *A masking rule on a new key: `customer.email`, masked.*
 
@@ -19849,11 +20142,11 @@ curl -X POST http://127.0.0.1:5091/api/v1/api-keys -H "X-API-Key: $TOKEN" -H 'Co
 ```
 
 `effective_limits` is what each comes to against the server's own limits - a key's limit only ever narrows them. In
-the Console: **Queries at once**, **Time limit**, **Rows per call** and **Quota**, in the **Limits** section of **API
+the Console: **Queries at once**, **Time limit**, **Rows per call** and **Quota**, on the **Limits** tab of **API
 keys → New API key**, or in a key's Edit. A role takes the same fields; for signed-in users each gets the role's
 quota as their own.
 
-[![The Limits section of the New API key screen: Queries at once 2, Time limit 30 seconds, Rows per call 5000, Quota calls 10000 per month, with Quota rows left blank](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)
+[![The Limits tab of the New API key screen: Queries at once 2, Time limit 30 seconds, Rows per call 5000, Quota calls 10000 per month, with Quota rows left blank](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-52-key-limits.png)
 
 *A key's limits: two queries at once, 30 seconds each, 5,000 rows a call, 10,000 calls a month.*
 
@@ -21362,7 +21655,13 @@ curl -X POST http://127.0.0.1:5000/api/v1/workspaces -H 'X-API-Key: demo-key' -H
 # {"name":"payments","description":"The payments team","created_at":"2026-10-16 20:16:58","created_by":"admin","members":0}
 ```
 
-Or in the Console: **Access → Workspaces → New workspace**.
+Or in the Console: **Access → Workspaces → New workspace** opens a screen of its own, in tabs: its name and
+description, its **Members** - each administrator limited to workspaces, given a role there - **What members can do**,
+each role's areas inside it, and **Then**: back to Workspaces, open it, or open it and connect its first database.
+
+[![The New workspace screen on its Members tab: risk, Fraud and risk analytics; farah as its owner and dmitri as a developer, the other workspace-only administrators not members, and alice, bob and carol named as reaching it already through their server-wide roles; the summary beside it, with Create workspace](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-60-new-workspace.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/guide-60-new-workspace.png)
+
+*Access → Workspaces → New workspace.*
 
 [![The Workspaces screen: the payments and catalogue workspaces, payments open with its members - bea as owner, dmitri as developer](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/workspaces.png)](https://raw.githubusercontent.com/AnanthaRajuC/QueryAPIGate/main/documentation/screenshots/workspaces.png)
 
@@ -22073,7 +22372,7 @@ dataplane:
 
 ```bash
 helm upgrade --install qag oci://ghcr.io/anantharajuc/charts/queryapigate -f values.yaml
-kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.59.0: listening on 0.0.0.0:5000, ...
+kubectl logs deploy/qag-queryapigate -c dataplane   # queryapigate-dataplane 0.61.0: listening on 0.0.0.0:5000, ...
 ```
 
 Behind the chart's ingress it serves as above: the chart sets `QUERYAPIGATE_TRUST_PROXY=1`, and the data plane reads
@@ -22087,7 +22386,7 @@ plane on port 5000. Both need the same secret, settings and store.
 
 ```bash
 export QUERYAPIGATE_DATAPLANE_SECRET="$(openssl rand -hex 32)"   # at least 16 characters; the same for both
-IMAGE=ghcr.io/anantharajuc/queryapigate:0.59.0
+IMAGE=ghcr.io/anantharajuc/queryapigate:0.61.0
 docker run -d --name qag -p 5000:5000 -v qag-data:/data --env-file qag.env \
     -e QUERYAPIGATE_DATAPLANE_SECRET -e QUERYAPIGATE_BIND=127.0.0.1:5001 "$IMAGE"
 docker run -d --name qag-dataplane --network container:qag -v qag-data:/data --env-file qag.env \
@@ -23398,6 +23697,400 @@ rm -rf ~/report-demo
 *Verified on 2026-12-05 with PostgreSQL 16 and Python 3.12 for the receiver: the `202` at once, the bad month refused
 before any job, the `webhook.test` delivered, and the `job.finished` POST a second after the 8-second report ended,
 its signature checked and its CSV fetched with the app's key.*
+
+
+# Guide 71: Save a record and its children in one call
+Source: https://queryapigate.com/Guide.dc.html?g=71-save-a-record-and-its-children-in-one-call
+
+# How to save a record and its children in one call
+
+**Time:** 15 minutes, with Docker. **You'll end up with:** one API, `POST /q/register_person`, that saves a person
+and their phone numbers and addresses together - all of it or none of it - written as plain `INSERT`s, on PostgreSQL
+or MySQL.
+
+> **Experimental** - query steps are new and may change in any minor release
+> ([ADR 0040](../documentation/adr/0040-multi-query-transactions.md),
+> [what experimental means](../CHANGELOG.md#versioning-and-compatibility)).
+
+How it works: a saved query holds **steps** instead of one statement. They run in order, in one transaction, on the
+query's connection: the person first, then one contact per item of the list the form sends, each given the person's
+new id. If the database refuses any of it, nothing is saved. Callers see one API with one name, checked like any
+other: the key's grants, parameter rules on every field of every contact, rate limits and `Idempotency-Key`. The full
+reference is [Query steps](../documentation/API.md#query-steps).
+
+## Step 1: A database for people and their contacts
+
+A test PostgreSQL. A contact points at its person, and the same contact can't be saved twice:
+
+```bash
+docker run -d --name crm-db -p 5435:5432 -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=crm postgres:16
+sleep 5
+docker exec -i crm-db psql -U postgres -d crm <<'SQL'
+CREATE TABLE person (id serial PRIMARY KEY, full_name text NOT NULL, email text NOT NULL UNIQUE);
+CREATE TABLE person_contact (
+    person_id int NOT NULL REFERENCES person (id),
+    kind text NOT NULL CHECK (kind IN ('phone', 'address')),
+    value text NOT NULL,
+    UNIQUE (person_id, kind, value));
+SQL
+```
+
+## Step 2: QueryAPIGate, with writes allowed
+
+```bash
+mkdir -p ~/crm-demo
+export QUERYAPIGATE_HOME=~/crm-demo QUERYAPIGATE_API_KEY=admin-secret QUERYAPIGATE_ALLOW_WRITES=1
+queryapigate serve
+```
+
+## Step 3: The API, and a key for the app
+
+In another terminal, the connection, then the query: three steps, and the parameters with a rule for every field of a
+contact:
+
+```bash
+curl -s -X POST localhost:5000/api/v1/connections -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
+    -d '{"name": "crm", "db": "postgres", "host": "127.0.0.1", "port": 5435, "user": "postgres",
+         "password": "pw", "database": "crm"}'
+curl -s -X POST localhost:5000/api/v1/queries -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' -d '{
+    "name": "register_person", "description": "Register a person and their contacts",
+    "connection_name": "crm", "publish": true,
+    "steps": [
+        {"name": "person", "returns": "one",
+         "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email) RETURNING id"},
+        {"name": "contacts", "for_each": "contacts", "as": "contact", "returns": "none",
+         "sql": "INSERT INTO person_contact (person_id, kind, value) VALUES (:person.id, :contact.kind, :contact.value)"},
+        {"name": "saved", "returns": "one",
+         "sql": "SELECT p.id, p.full_name, count(c.kind) AS contacts FROM person p LEFT JOIN person_contact c ON c.person_id = p.id WHERE p.id = :person.id GROUP BY p.id"}
+    ],
+    "parameters": {
+        "full_name": {"type": "str", "min_length": 1, "max_length": 100},
+        "email": {"type": "str", "pattern": "[^@ ]+@[^@ ]+"},
+        "contacts": {"type": "list", "min_items": 0, "max_items": 20,
+                     "items": {"kind": {"type": "str", "enum": ["phone", "address"]},
+                               "value": {"type": "str", "min_length": 1, "max_length": 200}}}
+    }}'
+curl -s -X POST localhost:5000/api/v1/api-keys -H 'X-API-Key: admin-secret' -H 'Content-Type: application/json' \
+    -d '{"name": "signup-form", "connections": [], "queries": [{"name": "register_person", "allow_writes": true}]}'
+```
+
+Keep the `secret` from the last response: it's the form's key. It may call this one query, and write through it,
+and nothing else.
+
+What the steps say:
+
+- **`person`** inserts the person, and `RETURNING id` gives its new id. `returns: "one"` means it must give exactly one
+  row - and lets later steps use it as `:person.id`.
+- **`contacts`** runs once for each item of the `contacts` list, which it calls `contact`: `:contact.kind` and
+  `:contact.value` are that item's fields. `returns: "none"`: it gives no rows. Its items go to PostgreSQL as one
+  multi-row `INSERT`.
+- **`saved`** reads back what was saved. The call answers with the last step's rows (`"result"` can name another).
+
+Saving checks the wiring: a step using `:person.name`, which `person` doesn't return, or `:contact.colour`, which a
+contact doesn't have, is refused with `invalid_steps`, naming the step.
+
+## Step 4: Call it
+
+What the form sends:
+
+```bash
+curl -s -X POST localhost:5000/q/register_person -H 'X-API-Key: <the form key>' -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: signup-7f3a' \
+    -d '{"params": {"full_name": "Asha Rao", "email": "asha@example.com",
+                    "contacts": [{"kind": "phone", "value": "+91 98450 00000"},
+                                 {"kind": "address", "value": "12 MG Road, Bengaluru"}]}}'
+```
+
+```json
+[{"id":1,"full_name":"Asha Rao","contacts":2}]
+```
+
+Sent again with the same `Idempotency-Key` - a form submitted twice, a retry after a timeout - it answers the same,
+with `Idempotent-Replayed: true`, and saves nothing more.
+
+## Step 5: See all or nothing
+
+A contact that breaks a rule is refused before anything runs, and the error says which:
+
+```bash
+curl -s -X POST localhost:5000/q/register_person -H 'X-API-Key: <the form key>' -H 'Content-Type: application/json' \
+    -d '{"params": {"full_name": "Ravi K", "email": "ravi@example.com",
+                    "contacts": [{"kind": "phone", "value": "080 1234"}, {"kind": "fax", "value": "080 5678"}]}}'
+```
+
+```json
+{"error":"Invalid parameters: contacts[1].kind must be one of: phone, address","code":"param_invalid", ...}
+```
+
+One the database refuses - here, the same phone number twice - rolls back the person already inserted in the same
+call:
+
+```bash
+curl -s -X POST localhost:5000/q/register_person -H 'X-API-Key: <the form key>' -H 'Content-Type: application/json' \
+    -d '{"params": {"full_name": "Ravi K", "email": "ravi@example.com",
+                    "contacts": [{"kind": "phone", "value": "080 1234"}, {"kind": "phone", "value": "080 1234"}]}}'
+docker exec crm-db psql -U postgres -d crm -c "SELECT count(*) FROM person WHERE email = 'ravi@example.com'"
+```
+
+The call answers `500`, `{"error":"Step 'contacts' failed - nothing was changed","code":"query_failed",
+"step":"contacts", ...}`, and the count is `0`: no Ravi without
+his contacts. Before steps, this took two calls - and a failed second call left the person behind.
+
+## Step 6: What history shows
+
+```bash
+curl -s 'localhost:5000/api/v1/queries/register_person/history?limit=3' -H 'X-API-Key: admin-secret'
+```
+
+Each call is one run. A successful one lists its steps - `{"name": "contacts", "rows": 2, "ms": 0.4}` - and a failed
+one names the step that failed. The Console shows the steps on the query's SQL tab, and its Run tab calls the query
+with the contacts typed as JSON.
+
+## On MySQL
+
+MySQL has no `RETURNING`, so the id comes from a step of its own, on the same connection and in the same transaction.
+The first step becomes two:
+
+```json
+{"name": "insert_person", "returns": "none",
+ "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email)"},
+{"name": "person", "returns": "one", "sql": "SELECT LAST_INSERT_ID() AS id"}
+```
+
+The rest is the same. Two things to know about MySQL's tables:
+
+- **Write the foreign key at table level**, `FOREIGN KEY (person_id) REFERENCES person (id)`. MySQL accepts
+  `person_id int REFERENCES person (id)` inside a column's definition and ignores it.
+- MariaDB 10.5 and later has `RETURNING`: the PostgreSQL steps work there unchanged. So does SQLite from 3.35, where a
+  steps transaction also turns on foreign-key checks, which SQLite otherwise leaves off.
+
+## On H2 and other JDBC databases
+
+H2 and DB2 give the new id back from a select over the insert, so the first step stays one:
+
+```json
+{"name": "person", "returns": "one",
+ "sql": "SELECT id FROM FINAL TABLE (INSERT INTO person (full_name, email) VALUES (:full_name, :email))"}
+```
+
+On SQL Server, `INSERT INTO person (full_name, email) OUTPUT INSERTED.id VALUES (:full_name, :email)`. On Oracle, a
+step `SELECT person_seq.NEXTVAL AS id FROM dual` comes first, and the insert uses `:person.id`. Two things differ from
+PostgreSQL:
+
+- H2 reserves `VALUE`: name the contact's column something else, and its field to match (`detail`, say).
+- A generic `jdbc` connection sends the contacts one by one rather than as one `INSERT` - and an error names the
+  contact that failed.
+
+## Going to production
+
+- **Grant the write to the query, not the key.** A `queries` grant with `"allow_writes": true` lets the form write
+  through `register_person` only; its key can't run other writes. Each step is still checked against the key's
+  `allowed_tables` and `allowed_write_ops`.
+- **Cap the lists.** `max_items` on the list, and `max_length` on each text field: the transaction holds its locks for
+  as long as its statements take, and a list of 1,000 contacts is 1,000 rows.
+- **Send an `Idempotency-Key`** from the form, one per submission: a double-click or a retry saves once.
+- **Watch the failures** in run history (`status=error`, the step named) and in `queryapigate_queries_total` on
+  `/metrics`, by status.
+- **Let an AI agent register people too**, over MCP: add `"agent_writes": "insert"` to the query (or `"approval"`, for
+  a person to approve each call, every step shown). Each step that writes is then held to a row ceiling - 1 row for
+  `person`, and the list's `max_items` for `contacts`. See
+  [write tools](../documentation/MCP.md#write-tools-agents-that-write-approved-by-a-person).
+- **Edit the steps in the Console**: New version, then What it runs - Steps. Each step lists the values it uses,
+  linked to the step or list they come from.
+- **Start from a template next time**: API, Templates, Insert - **A record and its children** builds these steps
+  from a table and the one whose foreign key points to it, the new key given back the way your database does.
+
+## Clean up
+
+```bash
+docker rm -fv crm-db
+rm -rf ~/crm-demo
+```
+
+*Verified on 2026-12-14 with PostgreSQL 16: the person and both contacts saved in one call, the same call with its
+`Idempotency-Key` replayed without a second write, the `fax` item refused with a `400` before anything ran, the
+repeated phone refused at step `contacts` with no person left behind, and history listing each step. The MySQL steps
+were run in the test suite on MySQL 8 and MariaDB 11.4.*
+
+
+# Guide 72: Build reports in Superset
+Source: https://queryapigate.com/Guide.dc.html?g=72-build-reports-in-superset
+
+# How to build reports in Superset from your saved queries
+
+**Time:** 30 minutes, with Docker. **You'll end up with:** charts, a filtered dashboard and a scheduled email in
+Apache Superset, all read from QueryAPIGate's APIs. Superset holds one read-only key and no database password.
+
+How it works: Superset talks to databases, not to REST APIs, so DuckDB stands between them. Superset sends DuckDB SQL,
+DuckDB fetches a saved query's whole result as Parquet, and works out the chart's totals from it. Dates arrive as
+dates and decimals as exact decimals. Nothing changes in QueryAPIGate.
+
+Every command and result below was run against
+[`deploy/superset`](https://github.com/AnanthaRajuC/QueryAPIGate/tree/main/deploy/superset), with Superset 6.1.0.
+To add this to a Superset you already run, read the steps, then [In your own Superset](#in-your-own-superset).
+
+## Step 1: Start it
+
+```bash
+docker compose -f deploy/superset/docker-compose.yml up --build -d --wait
+```
+
+The first run builds two images; after that it takes about 45 seconds. It starts:
+
+| Service | What it is |
+|---|---|
+| `postgres` | `shop`, a database of 50,000 orders from January to September 2026. Also Superset's own tables. |
+| `queryapigate` | The REST API on <http://127.0.0.1:5000>, configured from [`queryapigate.yaml`](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/deploy/superset/queryapigate.yaml). |
+| `superset`, `superset-worker` | Superset on <http://127.0.0.1:8088> (`admin` / `admin`), and the worker that sends scheduled reports. |
+| `redis` | Superset's chart cache, and the queue for its reports. |
+| `mailbox` | Catches the emails, and shows them on <http://127.0.0.1:8025>. |
+
+QueryAPIGate serves two APIs in the `reports` collection: `orders_report`, every order between two days, and
+`revenue_by_month`, totals worked out by PostgreSQL. Superset's key may run those two and nothing else: it names no
+connection, so it can't send SQL of its own.
+
+```bash
+curl 'http://127.0.0.1:5000/q/revenue_by_month?page_size=1' -H 'X-API-Key: superset-example-key'
+```
+```json
+[{"month":"2026-01-01","region":"East","category":"Books","orders":456,"revenue":23246.65}]
+```
+
+## Step 2: Connect Superset
+
+In Superset, **Settings > Database Connections > + Database**. Under *Supported databases* choose **DuckDB**, then
+**Connect this database with a SQLAlchemy URI string instead**:
+
+- **Display Name:** `QueryAPIGate`
+- **SQLAlchemy URI:** `duckdb:///:memory:`
+
+**Test connection**, then **Connect**. There is no address or key to type:
+[`superset_config.py`](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/deploy/superset/superset/superset_config.py)
+gives both to DuckDB each time Superset opens it.
+
+## Step 3: A saved query as a dataset
+
+In **SQL > SQL Lab**, pick the `QueryAPIGate` database and run:
+
+```sql
+SELECT * FROM read_parquet('http://queryapigate:5000/q/revenue_by_month?stream=true&format=parquet')
+```
+
+136 rows come back. The table icon beside **Limit** is **Save or Overwrite Dataset**: name it `revenue_by_month` and
+**Save & Explore**. It's now a dataset like any other, ready for a chart: a bar chart with `month` across, `SUM` of
+`revenue`, and `category` as the dimension.
+
+**Keep `stream=true`.** It asks for every row. Without it the API answers with one page, 10 rows unless you ask for
+more, and a chart would total those 10 without saying so.
+
+The Console writes this line for any of your queries: **Integrations > Connect an app > Apache Superset**.
+
+## Step 4: A dashboard's filters as the API's parameters
+
+`orders_report` takes `since`, `until` and `region`. Save this as a second dataset, `orders_report`:
+
+```sql
+SELECT * FROM read_parquet('http://queryapigate:5000/q/orders_report?stream=true&format=parquet&since={{ (from_dttm or "2026-01-01")[:10] }}&until={{ (to_dttm or "2026-12-31")[:10] }}{% set regions = filter_values("region") %}{% if regions | length == 1 %}&region={{ regions[0] | urlencode }}{% endif %}')
+```
+
+Make a table chart from it (`region`, `SUM` of `total`, `COUNT(*)`), put both charts on a dashboard, and add a filter
+on `region`. With no filter, the API sends 50,000 rows. With *West* picked, it sends 6,250, and with West and a time
+range of March, 823. The totals were the same as PostgreSQL's each time.
+
+Superset still applies its own filter to what arrives, so the parameters only save work; they can't make a chart
+wrong. Two details keep it that way:
+
+- **`| urlencode` on every filter value.** Superset puts the value straight into the SQL. Without it, a value with a
+  quote in it can add SQL of its own. With it, the same value reaches the API as text, and is refused with a `400`.
+- **`length == 1`.** The API takes one region. With two picked, nothing is passed, and Superset filters all the rows.
+
+## Step 5: A report by email
+
+**Settings > Alerts & Reports**, the **Reports** tab, **+ Report**. Choose the table chart as the content, **CSV** as
+the format, a schedule, and an address such as `reports@example.com`. With a schedule of every minute, the mail is at
+<http://127.0.0.1:8025> within two:
+
+```csv
+region,revenue,orders
+North,1123162.5,18750
+East,749292.5,12500
+South,748942.5,12500
+West,375722.5,6250
+```
+
+A report sent as text has the same table in the mail itself. **PNG and PDF reports need a browser** in the worker's
+image, which this example leaves out: see
+[Superset's guide](https://superset.apache.org/docs/configuration/alerts-reports/).
+
+If QueryAPIGate refuses the call, no mail is sent, and the report's log says *Error*. A chart's data is kept for five
+minutes here, though, so a report that runs inside them sends what was kept.
+
+## Step 6: See what Superset read
+
+```bash
+curl 'http://127.0.0.1:5000/api/v1/history?key=superset&limit=2' -H 'X-API-Key: superset-example-admin'
+```
+
+Each call is a run under the `superset` key, with its rows and time. The Console shows the same in the key's usage and
+each query's Metrics tab. They're all Superset's calls: the person looking at the dashboard is known to Superset, not
+to QueryAPIGate.
+
+## In your own Superset
+
+1. **Install DuckDB in every Superset container**, the workers included: `duckdb`, `duckdb-engine`, and DuckDB's
+   `httpfs` extension, as the example's
+   [`Dockerfile`](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/deploy/superset/superset/Dockerfile) does.
+2. **Copy the first part of `superset_config.py`** into yours, with `QUERYAPIGATE_URL` and `QUERYAPIGATE_KEY` in the
+   containers' environment. If you already set `DB_CONNECTION_MUTATOR`, `FEATURE_FLAGS` or
+   `DISALLOWED_SQL_FUNCTIONS`, merge them. It applies to every DuckDB database in that Superset.
+3. **Make a key for Superset alone**, for a collection of report APIs:
+
+   ```bash
+   curl -X POST https://api.example.com/api/v1/api-keys -H 'X-API-Key: <admin key>' -H 'Content-Type: application/json' \
+       -d '{"name": "superset", "connections": [], "collections": ["reports"], "allowed_ips": ["10.0.4.0/28"]}'
+   ```
+
+Two of those lines are what makes it safe:
+
+- **DuckDB is locked to QueryAPIGate's address.** An ordinary DuckDB connection can read any file Superset can: here,
+  `SELECT * FROM read_text('/etc/passwd')` from SQL Lab printed the server's file until these settings were added.
+- **`allowed_ips` names Superset's own addresses.** DuckDB can show the key to someone who writes SQL. The config
+  blocks the plain ways to ask, but not every way, so treat the key as known to anyone with SQL Lab on this database.
+  With `allowed_ips`, a copied key gets a `401` from anywhere else. Behind a proxy, set `QUERYAPIGATE_TRUST_PROXY` too
+  ([Restrict a key to IP addresses](18-restrict-a-key-to-ips.md)).
+
+## Good to know
+
+- **Total in the database when you can.** Every chart not in Superset's cache fetches the API's whole answer. On one
+  laptop, a chart over all 50,000 orders took 0.5 s, and one over `revenue_by_month`'s 136 rows 0.2 s.
+- **Keep Superset's chart cache on** (`DATA_CACHE_CONFIG`). A streamed answer isn't kept by a query's own `cache_ttl`.
+- **No `max_rows` on this key**, and mind `QUERYAPIGATE_STREAM_MAX_ROWS`. Both cut a long answer short, and a chart
+  totals what it got: with `max_rows: 1000`, 50,000 orders counted as 1,000.
+- **A `rate_limit` needs room.** DuckDB makes two calls for each chart, a `HEAD` and a `GET`. A chart over the limit
+  shows a `429` error.
+- **Hide personal columns with a mask** on the key or the query: Superset gets them already masked
+  ([Hide personal data](45-hide-personal-data-from-a-partner-or-an-ai-agent.md)).
+- **A query that writes, or has steps, can't be a dataset**: neither can be streamed.
+- **Don't use Shillelagh for this**, the connector for web APIs that comes with Superset. It reads one page: 10 rows,
+  or at most 1,000. It also keeps answers by address alone, so one key can be shown another key's data.
+
+## When something else fits better
+
+- **Analysts who explore the database freely** need Superset connected to the database itself. This is for reports on
+  the data you chose to publish.
+- **Millions of rows per chart:** [deliver the query to a bucket](44-deliver-a-daily-file-to-a-partners-bucket.md)
+  nightly as Parquet, and let Superset read the files.
+
+## Clean up
+
+```bash
+docker compose -f deploy/superset/docker-compose.yml down -v
+```
+
+*Verified on 2026-12-15 with Superset 6.1.0, DuckDB 1.5.6 and PostgreSQL 16: chart totals equal to PostgreSQL's with
+and without filters, CSV and text reports sent by Superset's scheduler, a report refused while the key was off, files
+and other addresses refused to SQL Lab, and the key refused from an address outside `allowed_ips`. PNG and PDF reports
+weren't run.*
 
 
 # The data plane is stable. Here is what that promises.

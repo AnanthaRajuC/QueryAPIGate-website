@@ -305,6 +305,8 @@ can be one saved query. On PostgreSQL, a writable CTE inserts the parent and han
 - MySQL, MariaDB and SQLite don't allow an `INSERT` inside a `WITH`. On a database with stored procedures, a saved
   `CALL register_person(:full_name, ...)` does the same in one call.
 - Send an [`Idempotency-Key`](#retrying-a-write-idempotency-key) with it, so a form submitted twice registers once.
+- On every database with transactions, and as plain `INSERT`s anyone can read: [query steps](#query-steps)
+  (experimental), several statements in one transaction.
 
 ### Retrying a write: `Idempotency-Key`
 
@@ -340,23 +342,28 @@ An AI agent's insert over MCP has its own `idempotency_key` argument ([MCP.md](M
 ### Drafts and publishing
 
 Every saved query has at most one **published** version: the one `/q/<name>` runs, and the one the catalog,
-`/openapi.json`, MCP tools, Postman and bundle exports describe. A version newer than the published one is a
-**draft**, and so is every version of a query with nothing published. A query with nothing published isn't served
-at all: `/q/<name>` answers 404.
+`/openapi.json`, MCP tools, Postman and bundle exports describe. A version that was never published is a
+**draft**, also once a newer one is published over it. So is a version newer than the published one (after a
+rollback), and every version of a query with nothing published. A query with nothing published isn't served at all:
+`/q/<name>` answers 404.
 
 - **Drafts are invisible to callers.** Only the admin key can run one, and only by asking for it by number
   (`?version=3`), to test it before publishing. For any other key, a draft's number answers the same 404 as a
   version that never existed.
-- **Older versions stay runnable** with `?version=`, as before: each was live once.
+- **Older versions that were live stay runnable** with `?version=`.
 - **A new version is a draft unless saved with `"publish": true`.** The Management API also publishes,
   unpublishes and rolls back to any earlier version. `queryapigate collection import` and `examples load` publish
   what they save.
-- **Deleting the published version** falls back to the newest version older than it, never to a draft. With none
-  older, the query is left unpublished.
+- **Deleting the published version** falls back to the newest older version that was live, never to a draft. With
+  none, the query is left unpublished.
 - `GET /api/v1/queries` shows each query's `published_version` (`null` when nothing is published).
 
 Stores created before this (schema 3 and older) are upgraded on first start with every query published at its
 newest version, so nothing a caller sees changes.
+
+Until 0.60 the store didn't record which versions had been live, and a draft that a newer version was published over
+could be run with `?version=`. Upgrading can't tell such a draft from a version that was live, so every version older
+than the published one counts as having been live then. Delete the ones no caller should reach.
 
 `POST /execute_sql_from_file` and `POST /execute_sql_with_parameters_from_file`, which ran a saved query named in
 the body, were deprecated in 0.14 and removed in 0.15 - use `/q/{name}`.
@@ -486,8 +493,15 @@ In the Console's Run tab a list is typed comma-separated and sent as the name re
 ### Text placeholders (legacy)
 
 Saved SQL may also contain `{name}` placeholders, which are substituted **as text** before the query runs. Because the
-value becomes part of the SQL it must be a number, a boolean, or a string made only of letters, digits, whitespace and
-`. , : @ % + / -`; anything else is rejected. Prefer bound `:name` parameters.
+value becomes part of the SQL, what it may be depends on where the placeholder stands:
+
+- **inside quotes** (`'{city}%'`): a number, a boolean, or a string made only of letters, digits, whitespace and
+  `. , : @ % + / -`;
+- **outside them** (`ORDER BY {column}`): a number, a boolean, a name (`price`, `shop.orders`), or a comma-separated list
+  of those, each with `ASC`, `DESC` and `NULLS FIRST`/`LAST` if you like. Any other text - an expression, a condition -
+  only if the parameter's `enum` lists it or it is the parameter's `default`: then it is yours, not the caller's.
+
+Anything else is rejected. Prefer bound `:name` parameters.
 
 ## List, change and delete saved queries
 
@@ -543,7 +557,7 @@ tag.
 | `DELETE /api/v1/queries/{name}/versions/{n}` | Delete one version; see [Drafts and publishing](#drafts-and-publishing) for what happens to the published one. |
 | `POST /api/v1/queries/{name}/publish` | `{"version": n}`: publish a draft, or an older version to roll back. |
 | `POST /api/v1/queries/{name}/unpublish` | Stop serving it; every version is kept. |
-| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection; each join's `left` is the table its condition joins to. And what it does with them: `columns` (the columns read from each table), `parameters` (where each bound parameter is used: its clause and the condition, as written), `outputs` (each result column traced to the `table.column`s it comes from, or the `expression` computing it), `ctes` (each with what it reads), `reads` (what the statement reads outside its CTEs) and `clauses` (WITH, SUBQUERY, JOIN, WHERE, GROUP BY, HAVING, WINDOW, UNION, DISTINCT, ORDER BY, LIMIT). Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables; a part that can't be told is empty. |
+| `GET /api/v1/queries/{name}/versions/{version}/flow` | The tables and joins the version's SQL touches, and the SQL formatted. `sources` lists the real tables it reads (no CTEs), each with the `schema` (or database) and `catalog` it's named with - `null` where the SQL leaves that to the connection; each join's `left` is the table its condition joins to. And what it does with them: `columns` (the columns read from each table), `parameters` (where each bound parameter is used: its clause and the condition, as written), `outputs` (each result column traced to the `table.column`s it comes from, or the `expression` computing it), `ctes` (each with what it reads), `reads` (what the statement reads outside its CTEs), `clauses` (WITH, SUBQUERY, JOIN, WHERE, GROUP BY, HAVING, WINDOW, UNION, DISTINCT, ORDER BY, LIMIT) and `changes`: what a write does, one entry per INSERT, UPDATE, DELETE or MERGE (a writable CTE's first) - its `operation` and `table`, each column it sets with the `value`, `parameters` and source columns that go in, each condition of its `where`, its `conflict` clause, and what it `gives` back. In a write, a parameter's clause is VALUES, SET or ON CONFLICT where it isn't a filter. Best effort: a query that can't be analyzed (Mongo, an unsupported dialect, a parse failure) has an `error` and no tables; a part that can't be told is empty. `changes` is read for H2 and JDBC connections too. |
 | `GET /api/v1/queries/{name}/history` | Its runs, newest first. Paged with `limit` and `cursor` (`next_cursor` in the response); filters `version`, `status`, `key`, `since`, `until`. A run of a version with `record_parameters` on carries `parameters`, the values it was bound with (text cut at 200 characters); no run keeps them otherwise ([Data protection](DATA_PROTECTION.md)). |
 | `GET /api/v1/queries/{name}/stats` | Its figures from every run counted, by the hour: `runs`, `errors`, `avg_duration_ms`, `max_duration_ms`, `avg_rows` (per successful run), `last_run_at`, `days` (runs and errors per day, in the server's time zone), `last_24_hours`, and `since`, the first hour counted. `version` for one version; every version without it. History keeps each version's newest runs (`QUERYAPIGATE_HISTORY_LIMIT`, 50) or a sample of them (`QUERYAPIGATE_HISTORY_SAMPLE_RATE`), so totals are read here, not from it: every run is counted, sampled out or not, served by Python or a data plane. Kept 400 days; counting starts at the upgrade to 0.55, from the runs history held then. |
 | `GET /api/v1/queries/{name}/metrics` | Its figures over `window` - `24h` (the default), `7d`, `30d` or `90d` - what the Console's Metrics tab draws: a `summary` (`runs`, `errors`, `availability` in percent, `avg_ms`, `max_ms`, `p50`, `p75`, `p90`, `p95`, `p99`, `avg_rows`, `rows`), a `series` with every hour (24h, 7d) or day (30d, 90d) of the window - `at`, its start on the server's clock, and the same figures - `versions` (runs a point of each version, with every version), the top 20 `callers` and `other_callers`, and `sources`: runs by the door they came through (`rest`, `mcp`, `export`, `dataplane`). Percentiles are read from latency buckets - within a quarter of the true value, never above `max_ms`. `detail_since` is the first hour with latency and callers: hours counted before the upgrade to schema 24 have totals only. `version` for one version; every version without it. |
@@ -1762,6 +1776,9 @@ Table names are matched case-insensitively and **qualified** (from 0.43; Trino's
 | `postgres` | `public.customer`, or the connection's `options.schema` instead of `public` |
 | `sqlite`, `duckdb` | `main.customer` |
 
+Because case doesn't count, two tables that differ in nothing else - quoted names on PostgreSQL, MySQL on Linux - share a
+grant: don't keep something secret in one while granting the other.
+
 So `["customer"]` doesn't reach `billing.customer`: grant that as `billing.customer`. A query naming a catalog too
 (`shop.public.orders`) needs a grant written the same way. On PostgreSQL, a table-restricted call runs with
 `search_path` set to that default schema, so its unqualified names resolve where they were checked, whatever the
@@ -1779,6 +1796,15 @@ same `404` as a table that doesn't exist.
 Omitted (or `null`) means no restriction, exactly today's behaviour. `PATCH /api/v1/api-keys/<name>` with an
 explicit `{"allowed_tables": null}` clears an existing restriction, the same pattern the other grant fields
 use.
+
+**Functions the database defines are opaque.** A table-valued function that reads data (`read_parquet`, `url`,
+`table_changes`, ...) is already refused for a table-restricted key (it names no table the list could check); a
+*scalar* function the parser doesn't recognise, though, might be a user-defined function that reads whatever it
+likes. By default such a name is allowed (it may be a built-in the parser hasn't modelled). Set
+`refuse_unknown_functions: true` alongside `allowed_tables` to refuse any statement that calls a function
+QueryAPIGate doesn't recognise as a built-in, with `403 table_not_allowed`. Off by default, no effect without
+`allowed_tables`, and - like `allowed_tables` itself - defence in depth on top of a database user with only the
+rights it needs, not a replacement for one.
 
 ### Column masking
 
@@ -1810,6 +1836,11 @@ expand `SELECT *`; one computed from a masked column is masked as a whole (`lowe
 `/q/<name>` and `/execute_sql` in every format, paged or streamed, MCP tools and exports; a cached response is kept per
 set of rules. A query's own rules and the caller's are **unioned** - per column the strictest action wins - so a
 query-level mask can only ever tighten what a caller sees, never loosen it.
+
+**A query's own rules are the version's.** They apply to the version they were saved with, so a caller asking for an
+older one that was published (`?version=1`) gets it as it was then, unmasked. When you add a rule to hide something,
+delete the versions without it (`DELETE /api/v1/queries/{name}/versions/{n}`) - or put the rule on the callers' keys or
+roles, where it applies to every version.
 
 **Refused, never served unmasked** (`403 mask_unresolvable`, before the query runs): a result column that can't be
 traced - table functions, whole-row references (`SELECT c FROM customer c`), a table alias that renames columns,
@@ -1990,7 +2021,8 @@ instance and the cache to a miss, and taking every instance out at once when Red
 a degraded service. It says which check failed, never why (an error can name a host): the log has that. Both need no
 key and aren't rate limited; `/ready`'s answer is reused for a second, so probes cost the store at most a query a
 second. The MCP server and `queryapigate events` answer both on their own ports. The Helm chart, the Kubernetes
-manifest and the scale-out Caddyfile probe readiness on `/ready` and liveness on `/health`.
+manifest and the scale-out Caddyfile probe readiness on `/ready`. `/health` is answered by a request thread, so while slow
+queries hold all of them it waits: the chart checks that the API server's port accepts a connection instead.
 
 ## Observability
 
@@ -2450,6 +2482,147 @@ the last reported change.
 **Limits, for now:** re-runs count against quotas but not rate limits (the subscription itself does);
 `queryapigate events` runs the queries itself, so it needs the main server's database drivers and network access;
 and on a `jdbc` or `h2` connection a change to any table re-runs every live query on it.
+
+## Query steps
+
+> **Experimental** ([ADR 0040](adr/0040-multi-query-transactions.md)): a version's steps, `returns`, `for_each` and
+> dotted values, lists of objects, the `step_rows` error, a run's steps in history, the steps in a query flow, plan
+> check or write request may change before it graduates. Not in Postman exports.
+
+A saved query version can hold **steps** in place of one `sql`: up to 16 statements on its connection, run in order in
+one transaction, and committed only if every step succeeds. Callers see one API, `POST /q/{name}`, as for any saved
+query. A form that saves a record and the rows that point at it - a person and their contacts, an order and its
+lines - is then atomic on PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, H2 and other JDBC databases, written as plain
+`INSERT`s.
+
+~~~json
+{
+    "name": "register_person",
+    "connection_name": "crm",
+    "description": "Register a person and their contacts",
+    "steps": [
+        {"name": "person", "returns": "one",
+         "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email) RETURNING id"},
+        {"name": "contacts", "for_each": "contacts", "as": "contact", "returns": "none",
+         "sql": "INSERT INTO person_contact (person_id, kind, value) VALUES (:person.id, :contact.kind, :contact.value)"},
+        {"name": "saved", "returns": "one",
+         "sql": "SELECT p.id, p.full_name, COUNT(c.kind) AS contacts FROM person p LEFT JOIN person_contact c ON c.person_id = p.id WHERE p.id = :person.id GROUP BY p.id, p.full_name"}
+    ],
+    "parameters": {
+        "full_name": {"type": "str", "required": true},
+        "email": {"type": "str", "pattern": "[^@]+@[^@]+"},
+        "contacts": {"type": "list", "min_items": 0, "max_items": 20,
+                     "items": {"kind": {"type": "str", "enum": ["phone", "address"]},
+                               "value": {"type": "str", "max_length": 200}}}
+    },
+    "publish": true
+}
+~~~
+
+`POST /q/register_person` with `{"params": {"full_name": "Asha Rao", "email": "asha@example.com", "contacts": [{"kind":
+"phone", "value": "+91 98450 00000"}]}}` answers with the `saved` step's row.
+
+**A step** has a `name` (unique in the version) and one statement in `sql`, and may have:
+
+| Field | What it does |
+|---|---|
+| `returns` | How many rows the step must give back: `one`, `many` (the default) or `none`. Another number rolls the call back with `409 step_rows`. A step whose row a later step uses is `one`. |
+| `for_each`, `as` | Runs the step once per item of a list-of-objects parameter, in order; `as` names the item in the SQL (`for_each`'s name by default). No items, no runs. |
+| `max_affected_rows` | The most rows the step may change; more, and the call is rolled back with `409 too_many_rows_affected`. |
+
+The version's `result` names the step whose rows the call answers with - the last step by default.
+
+**Values.** A step's SQL takes the call's parameters as `:full_name`, a column of an earlier `returns: one` step's row
+as `:person.id`, and the current item's field as `:contact.kind`. All are bound by the driver, never written into the
+SQL text. Each is checked when the version is saved: an earlier step must name the column in its `RETURNING` or
+`SELECT` list (`RETURNING *` can't be used this way), and an item field must be in the list's `items`. Parameter names
+can't start with `qag__`, which holds these values internally.
+
+**A list of objects** is a `list` whose `items` are field rules, each with the rules a parameter has. Each item is
+checked before anything runs: `contacts[1].kind must be one of: phone, address` is a `400`, and nothing is written.
+`min_items` can be `0` for such a list. Only a step's `for_each` takes one; a plain saved query refuses it.
+
+**The new id on MySQL.** MySQL has no `RETURNING` (MariaDB 10.5+, PostgreSQL, SQLite 3.35+ and DuckDB have), so the
+id comes from a step of its own, on the same connection and in the same transaction:
+
+~~~json
+{"name": "insert_person", "sql": "INSERT INTO person (full_name, email) VALUES (:full_name, :email)", "returns": "none"},
+{"name": "person", "sql": "SELECT LAST_INSERT_ID() AS id", "returns": "one"}
+~~~
+
+On SQLite before 3.35, `SELECT last_insert_rowid() AS id` does the same.
+
+**The new id on H2 and other JDBC databases.** One statement can insert and give the id back as rows - read when the
+version is saved, as `RETURNING` is:
+
+| Database | The step that inserts the person and gives `person.id` |
+|---|---|
+| H2, DB2 | `SELECT id FROM FINAL TABLE (INSERT INTO person (full_name) VALUES (:full_name))` |
+| SQL Server | `INSERT INTO person (full_name) OUTPUT INSERTED.id VALUES (:full_name)` |
+| Oracle, or any with a sequence | a step `SELECT person_seq.NEXTVAL AS id FROM dual`, then the insert with `:person.id` |
+
+Each is checked as the insert it is: a caller without writes is refused it. H2, Oracle and DB2 give an unquoted
+column's name in capitals (`ID`); `:person.id` finds it all the same.
+
+**What a call does, and what it answers:**
+
+| What failed | Answer |
+|---|---|
+| a parameter or an item breaks a rule | `400`, before anything runs |
+| the caller may not write, or a step touches a table or a write the caller's grant doesn't allow | `403`, with `step`, before anything runs |
+| the database refuses a step (a constraint, a foreign key) | `500 query_failed`, with `step` - and `item`, when its items ran one by one |
+| a step gave back the wrong number of rows | `409 step_rows`, with `step` |
+| a step changed more rows than its `max_affected_rows` | `409 too_many_rows_affected`, with `step` |
+| the time ran out | `504 query_timeout`: each statement is held to the time limit, and the call stops between steps once the limit has passed |
+
+In every case nothing is changed.
+
+- **Batched items.** A `for_each` step that is a plain `INSERT ... VALUES (...)`, with `returns: none`, sends its
+  items as one multi-row `INSERT` - one round trip for all of them, which counts once the
+  database is across a network. If it fails, the error names the step but not the item.
+- **Checked as any saved query.** Each step is checked on each call against the server's write setting, the caller's
+  write permission (a key's `allow_writes`, or a `queries` grant with `"allow_writes": true` for this query),
+  `allowed_write_ops` and `allowed_tables`. Masking applies to the rows of the answer.
+- **One call is one run:** one rate-limit count, one [`Idempotency-Key`](#retrying-a-write-idempotency-key) (the
+  whole transaction runs once), one entry in run history listing each step's `name`, `rows` and `ms`, and a trace span
+  per step. It can run as an [async job](#async-jobs), and live queries are told about each step's write.
+- **Its own connection only:** `?connection_name=` naming another is refused (`connection_fixed`).
+- **On H2 and JDBC connections** autocommit is off for the call's transaction. A generic `jdbc` connection sends a
+  `for_each` step's items one by one - Oracle, say, has no multi-row `VALUES` - and, as for any of its statements,
+  holds them to no time limit of its own: the call stops between steps once the limit has passed. Agents can't write
+  through them over MCP (as for one statement), and their plans aren't checked; Query flow shows what each step writes,
+  column by column, and the links between them, but not what a reading step does with its tables. Tested on H2, and on SQL Server 2022 through
+  Microsoft's JDBC driver.
+- **Isolation** is the database's default (READ COMMITTED on PostgreSQL, REPEATABLE READ on MySQL). On SQLite, a
+  steps transaction checks foreign keys (`PRAGMA foreign_keys=ON`), which SQLite otherwise leaves off. MySQL enforces a
+  foreign key written at table level, `FOREIGN KEY (person_id) REFERENCES person(id)`, and ignores one written inside a
+  column's definition.
+- **Not with** `cache_ttl` or `keyset`, and not streamed, paged by cursor, live or exported. A steps
+  query needs its `connection_name` - not ClickHouse, Trino or MongoDB - and uses only bound `:name` values, not
+  `{name}` text placeholders.
+- **Typed result columns** are the result step's, described without running a step - a write's `RETURNING` as the
+  `SELECT` it equals ([Typed result columns](#typed-result-columns)) - so `/openapi.json`, MCP's output schema and
+  `/catalog` type a steps query's rows as any query's, and `column_types` fills what the describe left `unknown`.
+- **Over MCP** a steps query is a tool, as any saved query is. One whose steps all read answers with its first page of
+  rows. One with a step that writes runs only as an agent's write
+  ([write tools](MCP.md#write-tools-agents-that-write-approved-by-a-person)): its author sets `agent_writes`, each
+  step that writes must be an `INSERT`, `UPDATE` or `DELETE` and nothing else (an `INSERT` alone for `"insert"`), and
+  the person approving sees every step, its SQL and the arguments. Each step that writes is held to its own
+  `max_affected_rows` - when it has none, to 1 row, or to its list's `max_items` for a `for_each` step; a query-level
+  `max_affected_rows` is refused. The write request has `steps` in place of `sql`, and `rows_affected` is every
+  writing step's rows together.
+- **Query flow** (`GET /api/v1/queries/{name}/versions/{version}/flow`) has each step's own flow under `steps` - with
+  `writes`, `for_each`, `as`, `gives` (the columns it gives back) and `changes` (what goes into each column, the
+  values named as written) - and `links`: each `:step.column` a later step
+  takes. **Plan check** (`POST .../plan`) explains each step that reads as the call runs it, a value from an earlier
+  step or an item bound to `'1'`; a step that writes isn't checked, and when every step writes it is `not_checked`.
+- **The Console** edits steps in New API and New version (What it runs: One statement or Steps): a card per step, and
+  under each the values it uses, linked to the earlier step or the list they come from. The SQL tab shows them
+  read-only, the Query flow which value goes into which column of which table, step by step, the Query plan each step's
+  check; the Run tab calls it with a JSON body (a list of objects as a JSON array), and Approvals shows a write
+  request's steps.
+
+A walkthrough: [Save a record and its children in one call](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/71-save-a-record-and-its-children-in-one-call.md).
 
 ## Async jobs
 
@@ -2997,8 +3170,8 @@ Both are off unless the server enables them (`QUERYAPIGATE_RATE_LIMIT`, `QUERYAP
 - **CORS.** For listed origins the server answers preflight (`OPTIONS`) requests and adds
   `Access-Control-Allow-Origin` to responses, exposing `X-Page`, `X-Page-Size`, `X-Has-More`, `X-RateLimit-*`
   (server-wide and per-key), `Retry-After`, `X-Request-Id`, `X-Cache`, `ETag`, `Deprecation` and `Link` to the page's
-  JavaScript. Allowed methods are `GET, POST, PATCH, DELETE, OPTIONS`; allowed request headers are `Content-Type`,
-  `X-API-Key`, `Authorization` and `X-Request-Id`. Credentials (cookies) are not used.
+  JavaScript. Allowed methods are `GET, POST, PUT, PATCH, DELETE, OPTIONS`; allowed request headers are `Content-Type`,
+  `X-API-Key`, `Authorization`, `X-Request-Id`, `Idempotency-Key`, `Prefer`, `If-Match` and `If-None-Match`. Credentials (cookies) are not used.
 
 ## Admin UI
 
@@ -3111,6 +3284,14 @@ database is down, the statement errors - never fails the save: `result_columns.e
 types: its statement becomes a temporary view, in an in-memory database that attaches the file read-only, and the
 view's declared types are read - plain columns get theirs, a `CAST` does on newer SQLite (3.45 does, 3.34 doesn't), an
 expression stays `unknown`, and SQLite doesn't enforce them unless the table is `STRICT`.
+
+**A query with [steps](#query-steps)** answers with its result step's rows, so that step is what is described, its
+dotted values (`:person.id`) bound to `NULL`. One that reads is described as it is. One that writes is never run:
+what it gives back is described as the `SELECT` it equals - `INSERT ... RETURNING id, full_name` as
+`SELECT id, full_name FROM <the table>`, as are SQL Server's `OUTPUT INSERTED.id` and H2's and DB2's
+`SELECT id FROM FINAL TABLE (INSERT ...)`. A result step that writes and gives back nothing has no columns, and one
+whose `RETURNING` reads another table (`UPDATE ... FROM`) isn't described. MySQL's `SELECT LAST_INSERT_ID() AS id` is
+a read, described as it is.
 
 **`column_types`** in a definition fills what a describe couldn't type - a MongoDB query's columns, an SQLite
 expression's: `{"total": "decimal"}`. It may only fill `unknown`: one the database contradicts refuses the save, with
@@ -3425,7 +3606,8 @@ events` and MCP tool calls - has the same shape:
 - **`request_id`** is also the response's `X-Request-Id` and appears on the server's log lines for the request, so
   a support conversation can find them. (`queryapigate events` errors have no `request_id`.)
 - Some errors add fields: `errors` (a map of parameter name to problem, for `param_invalid`, `param_required` and
-  invalid query definitions), `retry_after` (seconds, for `rate_limited`, also sent as `Retry-After`), `timeout`
+  invalid query definitions), `retry_after` (seconds, for `rate_limited` and the "try again shortly" refusals -
+  `too_many_concurrent`, `query_busy`, `pool_exhausted` - also sent as `Retry-After`), `timeout`
   (for `query_timeout`) and `detail`.
 - **`detail`** carries the database's own message when a query fails - except for a saved query (`/q/<name>`)
   called with a scoped key, which gets only the generic error, since the database's text
@@ -3455,9 +3637,11 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | Code | Status | Meaning |
 |------|--------|---------|
 | `invalid_body` | 400 | The request body isn't valid JSON, isn't an object, or has a field with a wrong value |
+| `invalid_steps` | 400 | A [query's steps](#query-steps) can't be saved: the message names the step and why |
 | `unknown_field` | 400 | The body has a field this route doesn't take |
 | `invalid_name` | 400 | A query, key, role, collection or connection name with characters it can't have |
-| `invalid_paging` | 400 | `page`/`page_size` not a positive whole number, or `page_size` over `QUERYAPIGATE_MAX_PAGE_SIZE` - or `cursor` and `page` together |
+| `sql_unreadable` | 400 | The statement can't be read as its database would read it - a string, quoted name or comment left open, or a form that versions of the database read differently - so it can't be checked, and isn't run |
+| `invalid_paging` | 400 | `page`/`page_size` not a positive whole number, `page` over 1,000,000,000,000, or `page_size` over `QUERYAPIGATE_MAX_PAGE_SIZE` - or `cursor` and `page` together |
 | `invalid_cursor` | 400 | `cursor` isn't one this query gave - from another query, or from before its keyset changed |
 | `cursor_unavailable` | 400 | A cursor on a query whose keyset column is masked for the caller - page it with `page` |
 | `invalid_idempotency_key` | 400 | `Idempotency-Key` isn't 1 to 255 visible ASCII characters |
@@ -3475,6 +3659,9 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `config_managed` | 409 | With `QUERYAPIGATE_CONFIG_LOCKED`, a change to something a configuration file manages - change it in the file |
 | `sql_required` | 400 | No SQL given |
 | `connection_required` | 400 | No connection named, and the saved query has none |
+| `connection_fixed` | 400 | A [query with steps](#query-steps) runs on its own connection only - not on another named in the call |
+| `steps_unsupported` | 400 | A [query with steps](#query-steps) is on a connection whose database can't run them (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, H2 and JDBC can) |
+| `not_exportable` | 400 | A [query with steps](#query-steps) can't be the query of an export |
 | `collection_required` | 400 | No collection named |
 | `table_required` | 400 | `/table_ddl` without `table` |
 | `multiple_statements` | 400 | More than one SQL statement |
@@ -3490,7 +3677,7 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `unauthorized` | 401 | Missing or wrong `X-API-Key` or bearer token |
 | `insufficient_scope` | 403 | On the MCP server: a valid access token that doesn't carry `QUERYAPIGATE_MCP_SCOPE` |
 | `admin_only` | 403 | Only an administrator may do this (manage the server, query or browse another database) |
-| `open_access_remote` | 403 | Open-access mode (no API key, administrator, JWT or MCP OAuth configured) answers only local clients; set `QUERYAPIGATE_API_KEY` to allow other hosts |
+| `open_access_remote` | 403 | Open-access mode (no API key, administrator, JWT or MCP OAuth configured) answers only local clients, asking for a local address (`localhost`, `127.0.0.1`) and not from another site's page; set `QUERYAPIGATE_API_KEY` to allow other hosts |
 | `role_forbidden` | 403 | The administrator's role can't do this; `capability` names what it needed, `role` the caller's role. For a move or merge that would widen access, `gaining` lists the keys and roles |
 | `workspace_required` | 403 | An administrator with no role in the workspace the call is for - only in others, which `workspaces` lists ([Workspaces](#workspaces)) |
 | `connection_forbidden` | 403 | This key may not use this connection |
@@ -3551,20 +3738,21 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `approval_pending` | 409 | An agent's write isn't approved yet |
 | `approval_rejected` | 403 | A person rejected the agent's write; the message gives their reason |
 | `approval_expired` | 409 | The agent's write wasn't approved, or run once approved, in time - ask again |
-| `approval_mismatch` | 403 | The arguments aren't the ones a person approved - an approval is for exactly one write |
+| `approval_mismatch` | 403 | The arguments aren't the ones a person approved - or the query, its connection or what the caller may do has changed since: an approval is for exactly one write |
 | `write_request_closed` | 409 | Approving or rejecting a write request that isn't pending |
 | `write_running` | 409 | That approved write is running now |
 | `own_write` | 403 | Approving or rejecting a write asked for under your own name - another approver must |
 | `too_many_pending_writes` | 429 | An agent has 100 writes waiting for approval already |
-| `idempotency_conflict` | 409 | An insert's idempotency key was used before with other arguments |
+| `idempotency_conflict` | 409 | An insert's idempotency key was used before with other arguments, or before the query, its connection or the caller's grants changed |
 | `idempotency_in_progress` | 409 | A write with this `Idempotency-Key` is still running; retry when it finishes (`Retry-After: 1`) |
 | `idempotency_response_not_kept` | 409 | This `Idempotency-Key`'s write already ran, and its answer was too large to keep |
 | `query_sunset` | 410 | The saved query's `sunset` has come: it no longer answers. The message names its successor, if it has one |
-| `too_many_rows_affected` | 409 | An agent's write would have changed more rows than its query's `max_affected_rows` - rolled back, nothing changed |
+| `too_many_rows_affected` | 409 | An agent's write, or a [step](#query-steps), would have changed more rows than its `max_affected_rows` - rolled back, nothing changed |
+| `step_rows` | 409 | A [step](#query-steps) gave back another number of rows than its `returns` says - rolled back, nothing changed |
 | `last_owner` | 409 | The change would leave no active owner while `QUERYAPIGATE_API_KEY` isn't set |
 | `examples_conflict` | 409 | Loading the examples would overwrite things that aren't examples |
 | `precondition_failed` | 412 | `If-Match` names a version of the resource that is no longer current |
-| `idempotency_key_reused` | 422 | This `Idempotency-Key` was used with another request - a new write needs a new key |
+| `idempotency_key_reused` | 422 | This `Idempotency-Key` was used with another request, or before the caller's grants changed - a new write needs a new key |
 | `rate_limited` | 429 | Over `QUERYAPIGATE_RATE_LIMIT` or the key's own `rate_limit`; retry after `retry_after` seconds |
 | `quota_exceeded` | 429 | The caller's usage quota for this period is used up; `quota` says which (`calls`, `rows`), `resets_at` when it resets |
 | `too_many_concurrent` | 429 | The caller already has `max_concurrent` queries running; retry when one finishes (`Retry-After: 1`) |
@@ -3573,6 +3761,7 @@ An error with no more specific code gets the one for its status: `invalid_reques
 | `result_shape_changed` | 500 | An export's value doesn't fit its column's described type: the query's result has changed shape - describe it again |
 | `query_busy` | 429 | The saved query already has its own `max_concurrent` runs in progress, across every caller; retry when one finishes (`Retry-After: 1`) |
 | `query_share` | 503 | The saved query is slow right now and already holds its share of this server process's request threads (`QUERYAPIGATE_QUERY_SHARE`); retry when one of its runs finishes (`Retry-After: 1`) |
+| `pool_exhausted` | 503 | The connection is at its `max_connections` limit of queries at once (per process); retry when one finishes (`Retry-After: 1`) |
 | `jobs_disabled`, `webhooks_disabled` | 404 | [Async jobs](#async-jobs) are off on this server (`QUERYAPIGATE_JOBS`); a webhook's test send while [webhooks](#webhooks) are off (`QUERYAPIGATE_WEBHOOKS`) - they can be set up, and wait |
 | `too_many_jobs` | 429 | The caller already has `QUERYAPIGATE_JOB_MAX_QUEUED` jobs queued or running; retry when one ends |
 | `job_not_found` | 404 | No such job - or it's another caller's |

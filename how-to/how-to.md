@@ -41,6 +41,8 @@ guide covers one scenario end to end, and every command and response in it was r
 69. [**Move a Spring Data repository onto saved queries**](69-move-a-spring-data-repository.md) (experimental) - a
     table's list and lookups by each index generated as a configuration file, the `findBy...` methods and `@Query`s
     imported from the Java source, list parameters for `findAllById`, and plans checked before anyone calls them.
+71. [**Save a record and its children in one call**](71-save-a-record-and-its-children-in-one-call.md) - query
+    steps (experimental): a person and their contacts in one transaction, all or nothing, on PostgreSQL or MySQL.
 
 ## Security and access control
 
@@ -122,6 +124,8 @@ guide covers one scenario end to end, and every command and response in it was r
     Connect → CLI.
 44. [**Deliver a daily file to a partner's bucket**](44-deliver-a-daily-file-to-a-partners-bucket.md) -
     a destination, an incremental export, a schedule, and what happens when a run fails.
+72. [**Build reports in Superset**](72-build-reports-in-superset.md) - Apache Superset reading saved queries through
+    DuckDB, in Docker Compose: charts, a dashboard's filters as parameters, emailed reports, and locking it down.
 
 ## Operating in production
 

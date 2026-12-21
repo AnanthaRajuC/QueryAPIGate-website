@@ -628,6 +628,24 @@ export const guides = [
   "time": "20 min",
   "timeMin": 20,
   "outcome": "A month-end report that takes longer than a request should, called as an API anyway - the call answers at once with a job, the report runs in the background, and your backend gets a signed POST when it's ready and fetches the CSV."
+ },
+ {
+  "num": "71",
+  "slug": "71-save-a-record-and-its-children-in-one-call",
+  "title": "Save a record and its children in one call",
+  "cat": "Queries",
+  "time": "15 min",
+  "timeMin": 15,
+  "outcome": "One API, POST /q/register_person, that saves a person and their phone numbers and addresses together - all of it or none of it - written as plain INSERTs, on PostgreSQL or MySQL."
+ },
+ {
+  "num": "72",
+  "slug": "72-build-reports-in-superset",
+  "title": "Build reports in Superset",
+  "cat": "Events & exports",
+  "time": "30 min",
+  "timeMin": 30,
+  "outcome": "Charts, a filtered dashboard and a scheduled email in Apache Superset, all read from QueryAPIGate's APIs. Superset holds one read-only key and no database password."
  }
 ];
 
