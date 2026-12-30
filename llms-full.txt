@@ -10319,11 +10319,11 @@ no credential for it. The server writes only to `/data` (the store's volume, or 
   a new connection at an internal address it doesn't list.
 - **The chart and image are signed by this repository's release workflow** (from 0.31, ADR 0018): keyless, by
   digest, the certificate naming `docker.yml` at the release's tag, the signature in Sigstore's public log - with SLSA
-  provenance, an SBOM and a GitHub attestation naming the commit. So a mirror, a moved tag or a look-alike repository
-  can't pass for a release: verify before you run it, and have the cluster refuse anything else (guide 59). What a
-  signature doesn't say: that the code is right. Someone who can push a tag here can still sign a release - the log
-  then records it. What it's built on is pinned too: base images by digest, every action by commit. Releases before
-  0.31 aren't signed.
+  provenance in a GitHub attestation naming the commit, and on the image an SBOM. So a mirror, a moved tag or a
+  look-alike repository can't pass for a release: verify before you run it, and have the cluster refuse anything else
+  (guide 59). What a signature doesn't say: that the code is right. Someone who can push a tag here can still sign a
+  release - the log then records it. What it's built on is pinned too: base images by digest, every action by commit.
+  Releases before 0.31 aren't signed.
 
 *Reviewed for 0.30 (ADR 0017).* Looked at: every pod's security context, the service account token left unmounted,
 `vaultToken` a projected token for Vault alone, the secret settings refused in `config`, the routes, what the
@@ -10976,8 +10976,9 @@ Security fixes are made against the latest released version.
 
 From 0.31, every image (`ghcr.io/anantharajuc/queryapigate`, and its `-h2` variant) and the Helm chart
 (`oci://ghcr.io/anantharajuc/charts/queryapigate`) is signed keyless with [cosign](https://docs.sigstore.dev/), by
-digest, by this repository's release workflow - and carries SLSA provenance, an SBOM and a GitHub attestation
-([ADR 0018](documentation/adr/0018-signed-releases.md)). A signature you can trust names exactly this identity:
+digest, by this repository's release workflow - and carries SLSA provenance as a GitHub attestation. Each image also
+carries an SBOM; the chart has none ([ADR 0018](documentation/adr/0018-signed-releases.md)). A signature you can trust
+names exactly this identity:
 
 ```bash
 cosign verify ghcr.io/anantharajuc/queryapigate:0.31.0 \
@@ -10988,7 +10989,7 @@ gh attestation verify oci://ghcr.io/anantharajuc/queryapigate:0.31.0 --owner Ana
 
 The same for the chart, `ghcr.io/anantharajuc/charts/queryapigate:0.31.0`. Anything else - another repository,
 another workflow, another tag, or no signature - isn't a release of this project. To have a cluster refuse it, and
-to read the SBOM: [guide 59](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/59-verify-a-release-before-you-run-it.md).
+to read an image's SBOM: [guide 59](https://github.com/AnanthaRajuC/QueryAPIGate/blob/main/how-to/59-verify-a-release-before-you-run-it.md).
 Releases before 0.31 aren't signed.
 
 ### SLSA level
@@ -12914,7 +12915,8 @@ mkdocs serve
    Release (the files, their `.intoto.jsonl`, the changelog's section as notes); the Docker workflow publishes the
    image. Check one: `gh attestation verify <the wheel> --owner AnanthaRajuC`.
 3. Add the release's upgrade fixtures (`tests/fixtures/stores/`, BACKLOG #65) from the published package, on a
-   branch with step 4, so every later version is tested against a store it really wrote:
+   branch with step 4, so every later version is tested against a store it really wrote. `tests/test_upgrades.py`
+   fails from the next version bump if a release has none:
 
    ~~~bash
    python -m venv /tmp/qag-X.Y.Z && /tmp/qag-X.Y.Z/bin/pip install "queryapigate[server,postgres]==X.Y.Z"
@@ -21410,7 +21412,7 @@ Source: https://queryapigate.com/Guide.dc.html?g=59-verify-a-release-before-you-
 release workflow, from the commit it names - and a cluster that refuses anything else.
 
 From 0.31, every image and the Helm chart is signed keyless with cosign, by digest, by `.github/workflows/docker.yml`
-on the release's tag, with SLSA provenance, an SBOM and a GitHub attestation
+on the release's tag, with SLSA provenance as a GitHub attestation. Each image also carries an SBOM; the chart has none
 ([ADR 0018](../documentation/adr/0018-signed-releases.md)). Keyless means there's no key to trust: the signing
 certificate names the workflow and the tag it ran on, and the signature is recorded in Sigstore's public log.
 
@@ -21494,6 +21496,8 @@ Rust image is `linux/amd64` for both platforms, because the data plane is cross-
 ([ADR 0030](../documentation/adr/0030-shipping-the-data-plane.md)).
 
 ## Read the SBOM
+
+The images carry one. The Helm chart doesn't.
 
 ```bash
 docker buildx imagetools inspect ghcr.io/anantharajuc/queryapigate-rehearsal:rehearsal-61cfb4fc727d --format '{{json .SBOM}}'
@@ -23995,7 +23999,10 @@ SELECT * FROM read_parquet('http://queryapigate:5000/q/orders_report?stream=true
 
 Make a table chart from it (`region`, `SUM` of `total`, `COUNT(*)`), put both charts on a dashboard, and add a filter
 on `region`. With no filter, the API sends 50,000 rows. With *West* picked, it sends 6,250, and with West and a time
-range of March, 823. The totals were the same as PostgreSQL's each time.
+range of March (`2026-03-01` to `2026-04-01`), 823. The totals were the same as PostgreSQL's each time.
+
+The March table counts 797 orders, not 823, and 797 is right. Superset's time range leaves out its end date, but the
+API's `until` includes it, so the 26 West orders of 1 April are sent too and Superset drops them.
 
 Superset still applies its own filter to what arrives, so the parameters only save work; they can't make a chart
 wrong. Two details keep it that way:
